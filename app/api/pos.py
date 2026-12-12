@@ -434,13 +434,12 @@ _METODOS_GASTO = {
 
 @router.post("/gastos")
 def crear_gasto_pos(body: GastoPos, usuario: dict = Depends(usuario_actual)):
-    """Registra un gasto del negocio o un retiro personal."""
+    """Registra un gasto del negocio o un retiro personal, validando la caja."""
     ubic = ubicacion_permitida(usuario, body.ubicacion_id)
 
     tipo = (body.tipo or "").strip().lower()
     if tipo not in ("negocio", "personal"):
         raise HTTPException(status_code=400, detail="El tipo debe ser 'negocio' o 'personal'.")
-
     if not body.descripcion.strip():
         raise HTTPException(status_code=400, detail="La descripción es obligatoria.")
     if body.monto <= 0:
@@ -448,9 +447,100 @@ def crear_gasto_pos(body: GastoPos, usuario: dict = Depends(usuario_actual)):
 
     metodo = _METODOS_GASTO.get((body.metodo_pago or "").strip().lower(), "efectivo")
 
-    resultado = registrar_gasto(body.descripcion.strip(), body.monto, tipo, metodo, ubic)
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
 
+        disponible = _saldos_caja(cursor, ubic).get(metodo, 0)
+        if float(body.monto) > disponible + 0.001:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No hay suficiente dinero en {metodo}. "
+                    f"Disponible: ${disponible:.2f}, intentas sacar ${float(body.monto):.2f}."
+                ),
+            )
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+    resultado = registrar_gasto(body.descripcion.strip(), body.monto, tipo, metodo, ubic)
     if isinstance(resultado, str):
         raise HTTPException(status_code=400, detail=resultado)
+    return resultado         
 
-    return resultado           
+def _saldos_caja(cursor, ubic):
+    """Saldo por método: pagos recibidos − gastos − compras."""
+    cursor.execute("""
+        SELECT t.tipo, COALESCE(SUM(t.monto), 0)
+        FROM transacciones t JOIN pedidos p ON p.id = t.pedido_id
+        WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+        GROUP BY t.tipo
+    """, {"ubic": ubic})
+    ingresos = dict(cursor.fetchall())
+
+    cursor.execute("""
+        SELECT metodo_pago, COALESCE(SUM(monto), 0)
+        FROM gastos
+        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+        GROUP BY metodo_pago
+    """, {"ubic": ubic})
+    gastos = dict(cursor.fetchall())
+
+    cursor.execute("""
+        SELECT metodo_pago, COALESCE(SUM(monto), 0)
+        FROM compras
+        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+        GROUP BY metodo_pago
+    """, {"ubic": ubic})
+    compras = dict(cursor.fetchall())
+
+    return {
+        metodo: round(
+            float(ingresos.get(metodo, 0))
+            - float(gastos.get(metodo, 0))
+            - float(compras.get(metodo, 0)),
+            2,
+        )
+        for metodo in ("efectivo", "transferencia", "tarjeta", "pedidosya")
+    }
+
+
+@router.get("/caja/saldos")
+def saldos_caja(
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Cuánto dinero hay disponible por método de pago."""
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        saldos = _saldos_caja(cursor, ubic)
+        return {
+            "ubicacion_id": ubic,
+            "saldos": saldos,
+            "total_en_caja": round(
+                saldos["efectivo"] + saldos["transferencia"] + saldos["tarjeta"], 2
+            ),
+            "por_cobrar": saldos["pedidosya"],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al calcular la caja: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass  
