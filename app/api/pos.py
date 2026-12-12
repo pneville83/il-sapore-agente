@@ -3,20 +3,26 @@
 Endpoints del POS (panel React).
 
 Todos exigen el token firmado que devuelve POST /login (app/core/security.py).
-Leen y escriben el MISMO esquema que el agente: un pedido hecho en el POS
+Leen y escriben el MISMO esquema que usa el agente: un pedido hecho en el POS
 y uno hecho por el bot deben ser indistinguibles.
+
+Reglas de dinero:
+  - transacciones = pagos de pedidos (tipo = método) + movimientos de
+    liquidación (pedido_id NULL, cuenta='LIQUIDACION').
+  - gastos = egresos del negocio o retiros personales.
+  - Los gastos solo se pagan en efectivo o desde el banco.
+  - Tarjeta y Pedidos Ya son canales: su dinero se usa al liquidar.
 """
-from typing import Optional
+from typing import List, Optional
 
 import psycopg2
 from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel
 
 from app.core.config import DATABASE_URL
 from app.core.security import verificar_token
-from pydantic import BaseModel
-from typing import List
-from app.tools.pedidos import crear_pedido_pos
 from app.tools.gastos import registrar_gasto
+from app.tools.pedidos import crear_pedido_pos
 
 router = APIRouter()
 
@@ -80,6 +86,50 @@ def ubicacion_permitida(usuario: dict, ubicacion_id: Optional[int]) -> int:
     if ubicacion_id and int(ubicacion_id) != int(usuario["ubicacion_id"]):
         raise HTTPException(status_code=403, detail="No puedes operar en otra sede.")
     return int(usuario["ubicacion_id"])
+
+
+# ============================================================
+# HELPERS DE DINERO
+# ============================================================
+
+def _saldos_caja(cursor, ubic):
+    """
+    Saldo por método: pagos y liquidaciones − gastos − compras.
+    Incluye las transacciones sin pedido (movimientos de liquidación).
+    """
+    cursor.execute("""
+        SELECT t.tipo, COALESCE(SUM(t.monto), 0)
+        FROM transacciones t
+        WHERE (%(ubic)s IS NULL OR t.ubicacion_id = %(ubic)s)
+        GROUP BY t.tipo
+    """, {"ubic": ubic})
+    ingresos = dict(cursor.fetchall())
+
+    cursor.execute("""
+        SELECT metodo_pago, COALESCE(SUM(monto), 0)
+        FROM gastos
+        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+        GROUP BY metodo_pago
+    """, {"ubic": ubic})
+    gastos = dict(cursor.fetchall())
+
+    cursor.execute("""
+        SELECT metodo_pago, COALESCE(SUM(monto), 0)
+        FROM compras
+        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+        GROUP BY metodo_pago
+    """, {"ubic": ubic})
+    compras = dict(cursor.fetchall())
+
+    return {
+        metodo: round(
+            float(ingresos.get(metodo, 0))
+            - float(gastos.get(metodo, 0))
+            - float(compras.get(metodo, 0)),
+            2,
+        )
+        for metodo in ("efectivo", "transferencia", "tarjeta", "pedidosya")
+    }
 
 
 # ============================================================
@@ -218,7 +268,12 @@ def listar_ubicaciones(usuario: dict = Depends(usuario_actual)):
             if conexion: conexion.close()
         except Exception:
             pass
-        
+
+
+# ============================================================
+# PEDIDOS
+# ============================================================
+
 class ItemPedido(BaseModel):
     producto_id: int
     cantidad: int = 1
@@ -264,9 +319,13 @@ def crear_pedido_pos_endpoint(body: PedidoPos, usuario: dict = Depends(usuario_a
     )
 
     if resultado.get("estado") != "ok":
-        raise HTTPException(status_code=400, detail=resultado.get("mensaje", "No se pudo crear el pedido."))
+        raise HTTPException(
+            status_code=400,
+            detail=resultado.get("mensaje", "No se pudo crear el pedido."),
+        )
 
     return resultado
+
 
 # ============================================================
 # REPORTES
@@ -283,11 +342,10 @@ def reporte_resumen(
 
     - Admin: siempre su sede.
     - Superadmin: la sede que pida; sin ubicacion_id devuelve todas juntas.
-    - Separar gastos de negocio de los personales: los personales NO
-      reducen la ganancia del negocio (son retiros del dueño).
+    - Los retiros personales NO reducen la ganancia del negocio.
     """
     if usuario["rol"] == "superadmin":
-        ubic = ubicacion_id          # None = todas las sedes
+        ubic = ubicacion_id
     else:
         ubic = ubicacion_permitida(usuario, ubicacion_id)
 
@@ -297,7 +355,6 @@ def reporte_resumen(
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
 
-        # Fecha del día (zona Ecuador)
         cursor.execute("""
             SELECT COALESCE(%s::date,
                    (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)
@@ -306,7 +363,6 @@ def reporte_resumen(
 
         params = {"ubic": ubic, "fecha": dia}
 
-        # 1. Ventas del día
         cursor.execute("""
             SELECT COUNT(*), COALESCE(SUM(p.total), 0)
             FROM pedidos p
@@ -316,7 +372,6 @@ def reporte_resumen(
         """, params)
         num_pedidos, total_vendido = cursor.fetchone()
 
-        # 2. Costo de los productos vendidos
         cursor.execute("""
             SELECT COALESCE(SUM(d.cantidad * pu.costo), 0)
             FROM pedidos p
@@ -334,7 +389,6 @@ def reporte_resumen(
         """, params)
         costo_productos = cursor.fetchone()[0]
 
-        # 3. Gastos separados por tipo
         cursor.execute("""
             SELECT tipo, COALESCE(SUM(monto), 0)
             FROM gastos
@@ -346,7 +400,6 @@ def reporte_resumen(
         gastos_negocio = gastos.get("negocio", 0)
         gastos_personal = gastos.get("personal", 0)
 
-        # 4. Compras
         cursor.execute("""
             SELECT COALESCE(SUM(monto), 0)
             FROM compras
@@ -355,7 +408,6 @@ def reporte_resumen(
         """, params)
         total_compras = cursor.fetchone()[0]
 
-        # 5. Cobros por método de pago
         cursor.execute("""
             SELECT t.tipo, COALESCE(SUM(t.monto), 0)
             FROM transacciones t
@@ -406,6 +458,8 @@ def reporte_resumen(
             ),
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al generar el resumen: {e}")
     finally:
@@ -413,7 +467,216 @@ def reporte_resumen(
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception:
-            pass            
+            pass
+
+
+@router.get("/reportes/periodo")
+def reporte_periodo(
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """
+    Reporte completo de un período: ventas, rentabilidad, gastos, retiros,
+    caja por método y productos más vendidos.
+    Sin fechas: del 1 del mes a hoy.
+    """
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        cursor.execute("""
+            SELECT COALESCE(%s::date, date_trunc('month',
+                     (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)::date),
+                   COALESCE(%s::date,
+                     (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)
+        """, (desde, hasta))
+        d_desde, d_hasta = cursor.fetchone()
+
+        if d_desde > d_hasta:
+            raise HTTPException(status_code=400, detail="La fecha 'desde' es posterior a 'hasta'.")
+
+        p = {"ubic": ubic, "desde": d_desde, "hasta": d_hasta}
+        filtro_pedido = """
+            (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+            AND (p.fecha AT TIME ZONE 'America/Guayaquil')::date BETWEEN %(desde)s AND %(hasta)s
+            AND COALESCE(p.estado, '') <> 'Cancelado'
+        """
+
+        cursor.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM(p.total), 0)
+            FROM pedidos p WHERE {filtro_pedido}
+        """, p)
+        num_pedidos, total_vendido = cursor.fetchone()
+
+        cursor.execute(f"""
+            SELECT COALESCE(SUM(d.cantidad * pu.costo), 0)
+            FROM pedidos p
+            JOIN detalles_pedido d ON d.pedido_id = p.id
+            JOIN precios_ubicacion pu
+              ON pu.producto_id = d.producto_id
+             AND pu.ubicacion_id = p.ubicacion_id
+             AND ((pu.variacion_id IS NULL AND d.variacion_id IS NULL)
+                  OR pu.variacion_id = d.variacion_id)
+            WHERE {filtro_pedido}
+        """, p)
+        costo_productos = cursor.fetchone()[0]
+
+        cursor.execute("""
+            SELECT tipo, COALESCE(SUM(monto), 0)
+            FROM gastos
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+              AND (fecha AT TIME ZONE 'America/Guayaquil')::date BETWEEN %(desde)s AND %(hasta)s
+            GROUP BY tipo
+        """, p)
+        gastos = dict(cursor.fetchall())
+
+        cursor.execute("""
+            SELECT COALESCE(SUM(monto), 0)
+            FROM compras
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+              AND (fecha AT TIME ZONE 'America/Guayaquil')::date BETWEEN %(desde)s AND %(hasta)s
+        """, p)
+        total_compras = cursor.fetchone()[0]
+
+        cursor.execute(f"""
+            SELECT t.tipo, COALESCE(SUM(t.monto), 0)
+            FROM transacciones t
+            JOIN pedidos p ON p.id = t.pedido_id
+            WHERE {filtro_pedido}
+            GROUP BY t.tipo ORDER BY t.tipo
+        """, p)
+        por_metodo = [
+            {"tipo": tipo, "monto": float(monto),
+             "es_caja": tipo in ("efectivo", "transferencia", "tarjeta")}
+            for tipo, monto in cursor.fetchall()
+        ]
+
+        cursor.execute(f"""
+            SELECT pr.nombre,
+                   COALESCE(d.nombre_variacion, '') AS variacion,
+                   SUM(d.cantidad) AS cantidad,
+                   SUM(d.cantidad * d.precio_unitario) AS ingresos,
+                   SUM(d.cantidad * pu.costo) AS costo
+            FROM pedidos p
+            JOIN detalles_pedido d ON d.pedido_id = p.id
+            JOIN productos pr ON pr.id = d.producto_id
+            JOIN precios_ubicacion pu
+              ON pu.producto_id = d.producto_id
+             AND pu.ubicacion_id = p.ubicacion_id
+             AND ((pu.variacion_id IS NULL AND d.variacion_id IS NULL)
+                  OR pu.variacion_id = d.variacion_id)
+            WHERE {filtro_pedido}
+            GROUP BY pr.nombre, d.nombre_variacion
+            ORDER BY ingresos DESC
+            LIMIT 20
+        """, p)
+        productos = [
+            {
+                "nombre": n, "variacion": v, "cantidad": int(c),
+                "ingresos": float(i), "costo": float(co),
+                "ganancia": round(float(i) - float(co), 2),
+            }
+            for n, v, c, i, co in cursor.fetchall()
+        ]
+
+        cursor.execute(f"""
+            SELECT x.dia, SUM(x.venta) AS venta, SUM(x.costo) AS costo
+            FROM (
+                SELECT p.id,
+                       (p.fecha AT TIME ZONE 'America/Guayaquil')::date AS dia,
+                       p.total AS venta,
+                       COALESCE(SUM(d.cantidad * pu.costo), 0) AS costo
+                FROM pedidos p
+                LEFT JOIN detalles_pedido d ON d.pedido_id = p.id
+                LEFT JOIN precios_ubicacion pu
+                  ON pu.producto_id = d.producto_id
+                 AND pu.ubicacion_id = p.ubicacion_id
+                 AND ((pu.variacion_id IS NULL AND d.variacion_id IS NULL)
+                      OR pu.variacion_id = d.variacion_id)
+                WHERE {filtro_pedido}
+                GROUP BY p.id, p.fecha, p.total
+            ) x
+            GROUP BY x.dia ORDER BY x.dia
+        """, p)
+        por_dia = [
+            {"dia": dia.isoformat(), "ventas": float(ventas),
+             "costo": float(costo), "ganancia": round(float(ventas) - float(costo), 2)}
+            for dia, ventas, costo in cursor.fetchall()
+        ]
+
+        cursor.execute("""
+            SELECT fecha, descripcion, monto, metodo_pago, tipo
+            FROM gastos
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+              AND (fecha AT TIME ZONE 'America/Guayaquil')::date BETWEEN %(desde)s AND %(hasta)s
+            ORDER BY fecha DESC LIMIT 50
+        """, p)
+        gastos_detalle = [
+            {"fecha": f.isoformat(), "descripcion": d, "monto": float(m),
+             "metodo_pago": mp, "tipo": t}
+            for f, d, m, mp, t in cursor.fetchall()
+        ]
+
+        venta = float(total_vendido)
+        costo = float(costo_productos)
+        bruta = venta - costo
+        g_negocio = float(gastos.get("negocio", 0))
+        g_personal = float(gastos.get("personal", 0))
+        neta = bruta - g_negocio - float(total_compras)
+
+        return {
+            "rango": {"desde": d_desde.isoformat(), "hasta": d_hasta.isoformat(), "ubicacion_id": ubic},
+            "ventas": {
+                "pedidos": num_pedidos,
+                "total": round(venta, 2),
+                "ticket_promedio": round(venta / num_pedidos, 2) if num_pedidos else 0,
+            },
+            "rentabilidad": {
+                "costo_productos": round(costo, 2),
+                "ganancia_bruta": round(bruta, 2),
+                "margen_bruto_pct": round((bruta / venta) * 100, 1) if venta else 0,
+                "gastos_negocio": round(g_negocio, 2),
+                "compras": round(float(total_compras), 2),
+                "ganancia_neta": round(neta, 2),
+                "margen_neto_pct": round((neta / venta) * 100, 1) if venta else 0,
+            },
+            "retiros_personales": round(g_personal, 2),
+            "caja": {
+                "por_metodo": por_metodo,
+                "caja_periodo": round(sum(m["monto"] for m in por_metodo if m["es_caja"]), 2),
+                "por_cobrar_plataformas": round(
+                    sum(m["monto"] for m in por_metodo if not m["es_caja"]), 2
+                ),
+            },
+            "productos": productos,
+            "por_dia": por_dia,
+            "gastos_detalle": gastos_detalle,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al generar el reporte: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+# ============================================================
+# GASTOS (solo efectivo o banco)
+# ============================================================
 
 class GastoPos(BaseModel):
     descripcion: str
@@ -425,10 +688,8 @@ class GastoPos(BaseModel):
 
 _METODOS_GASTO = {
     "efectivo": "efectivo",
+    "banco": "transferencia",
     "transferencia": "transferencia",
-    "tarjeta": "tarjeta",
-    "pedidos ya": "pedidosya",
-    "pedidosya": "pedidosya",
 }
 
 
@@ -445,7 +706,13 @@ def crear_gasto_pos(body: GastoPos, usuario: dict = Depends(usuario_actual)):
     if body.monto <= 0:
         raise HTTPException(status_code=400, detail="El monto debe ser mayor que cero.")
 
-    metodo = _METODOS_GASTO.get((body.metodo_pago or "").strip().lower(), "efectivo")
+    metodo = _METODOS_GASTO.get((body.metodo_pago or "").strip().lower())
+    if not metodo:
+        raise HTTPException(
+            status_code=400,
+            detail="Un gasto solo puede pagarse en efectivo o desde el banco. "
+                   "Tarjeta y Pedidos Ya se usan al liquidar.",
+        )
 
     conexion = None
     cursor = None
@@ -472,51 +739,23 @@ def crear_gasto_pos(body: GastoPos, usuario: dict = Depends(usuario_actual)):
     resultado = registrar_gasto(body.descripcion.strip(), body.monto, tipo, metodo, ubic)
     if isinstance(resultado, str):
         raise HTTPException(status_code=400, detail=resultado)
-    return resultado         
+    return resultado
 
-def _saldos_caja(cursor, ubic):
-    """Saldo por método: pagos recibidos − gastos − compras."""
-    cursor.execute("""
-        SELECT t.tipo, COALESCE(SUM(t.monto), 0)
-        FROM transacciones t JOIN pedidos p ON p.id = t.pedido_id
-        WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
-        GROUP BY t.tipo
-    """, {"ubic": ubic})
-    ingresos = dict(cursor.fetchall())
 
-    cursor.execute("""
-        SELECT metodo_pago, COALESCE(SUM(monto), 0)
-        FROM gastos
-        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
-        GROUP BY metodo_pago
-    """, {"ubic": ubic})
-    gastos = dict(cursor.fetchall())
-
-    cursor.execute("""
-        SELECT metodo_pago, COALESCE(SUM(monto), 0)
-        FROM compras
-        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
-        GROUP BY metodo_pago
-    """, {"ubic": ubic})
-    compras = dict(cursor.fetchall())
-
-    return {
-        metodo: round(
-            float(ingresos.get(metodo, 0))
-            - float(gastos.get(metodo, 0))
-            - float(compras.get(metodo, 0)),
-            2,
-        )
-        for metodo in ("efectivo", "transferencia", "tarjeta", "pedidosya")
-    }
-
+# ============================================================
+# CAJA
+# ============================================================
 
 @router.get("/caja/saldos")
 def saldos_caja(
     ubicacion_id: Optional[int] = None,
     usuario: dict = Depends(usuario_actual),
 ):
-    """Cuánto dinero hay disponible por método de pago."""
+    """
+    Dinero por método.
+    - disponible_para_gastar: efectivo + banco (lo que puedes usar hoy).
+    - pendiente_de_liquidar: tarjeta + pedidosya (esperan liquidación).
+    """
     if usuario["rol"] == "superadmin":
         ubic = ubicacion_id
     else:
@@ -531,10 +770,8 @@ def saldos_caja(
         return {
             "ubicacion_id": ubic,
             "saldos": saldos,
-            "total_en_caja": round(
-                saldos["efectivo"] + saldos["transferencia"] + saldos["tarjeta"], 2
-            ),
-            "por_cobrar": saldos["pedidosya"],
+            "disponible_para_gastar": round(saldos["efectivo"] + saldos["transferencia"], 2),
+            "pendiente_de_liquidar": round(saldos["tarjeta"] + saldos["pedidosya"], 2),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al calcular la caja: {e}")
@@ -543,4 +780,127 @@ def saldos_caja(
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception:
-            pass  
+            pass
+
+
+# ============================================================
+# LIQUIDACIONES (tarjeta / Pedidos Ya → banco)
+# ============================================================
+
+class LiquidacionPos(BaseModel):
+    origen: str
+    monto_bruto: float
+    comisiones: float = 0
+    devoluciones: float = 0
+    banco_id: Optional[int] = None
+    notas: Optional[str] = None
+    ubicacion_id: Optional[int] = None
+
+
+@router.post("/liquidaciones")
+def crear_liquidacion(body: LiquidacionPos, usuario: dict = Depends(usuario_actual)):
+    """
+    Mueve dinero de un canal (tarjeta / Pedidos Ya) al banco.
+
+    Registra tres cosas:
+      1. salida del canal por el bruto (transacción negativa)
+      2. entrada al banco por el bruto (transacción positiva)
+      3. comisiones y devoluciones como gasto del negocio
+
+    El neto que llega al banco es bruto − comisiones − devoluciones.
+    """
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+
+    origen = (body.origen or "").strip().lower()
+    if origen not in ("tarjeta", "pedidosya"):
+        raise HTTPException(status_code=400, detail="El origen debe ser 'tarjeta' o 'pedidosya'.")
+
+    bruto = round(float(body.monto_bruto), 2)
+    comisiones = round(float(body.comisiones or 0), 2)
+    devoluciones = round(float(body.devoluciones or 0), 2)
+
+    if bruto <= 0:
+        raise HTTPException(status_code=400, detail="El monto bruto debe ser mayor que cero.")
+    if comisiones < 0 or devoluciones < 0:
+        raise HTTPException(status_code=400, detail="Comisiones y devoluciones no pueden ser negativas.")
+    if comisiones + devoluciones > bruto:
+        raise HTTPException(status_code=400, detail="Comisiones y devoluciones no pueden superar el bruto.")
+
+    neto = round(bruto - comisiones - devoluciones, 2)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        disponible = _saldos_caja(cursor, ubic).get(origen, 0)
+        if bruto > disponible + 0.001:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No hay ${bruto:.2f} pendientes en {origen}. Disponible: ${disponible:.2f}.",
+            )
+
+        cursor.execute("""
+            INSERT INTO liquidaciones
+                (ubicacion_id, origen, monto_bruto, comisiones, devoluciones,
+                 monto_neto, banco_id, notas)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, fecha
+        """, (ubic, origen, bruto, comisiones, devoluciones, neto,
+              body.banco_id, body.notas))
+        liq_id, fecha = cursor.fetchone()
+
+        cursor.execute("""
+            INSERT INTO transacciones
+                (tipo, monto, descripcion, cuenta, ubicacion_id, liquidacion_id)
+            VALUES (%s, %s, %s, 'LIQUIDACION', %s, %s)
+        """, (origen, -bruto, f"Liquidación #{liq_id} ({origen})", ubic, liq_id))
+
+        cursor.execute("""
+            INSERT INTO transacciones
+                (tipo, monto, descripcion, cuenta, ubicacion_id, liquidacion_id)
+            VALUES ('transferencia', %s, %s, 'LIQUIDACION', %s, %s)
+        """, (bruto, f"Liquidación #{liq_id} al banco", ubic, liq_id))
+
+        if comisiones + devoluciones > 0:
+            cursor.execute("""
+                INSERT INTO gastos
+                    (descripcion, monto, tipo, metodo_pago, ubicacion_id)
+                VALUES (%s, %s, 'negocio', 'transferencia', %s)
+            """, (
+                f"Comisiones/devoluciones liquidación #{liq_id} ({origen})",
+                round(comisiones + devoluciones, 2),
+                ubic,
+            ))
+
+        conexion.commit()
+
+        return {
+            "estado": "ok",
+            "liquidacion_id": liq_id,
+            "fecha": fecha.isoformat(),
+            "origen": origen,
+            "monto_bruto": bruto,
+            "comisiones": comisiones,
+            "devoluciones": devoluciones,
+            "monto_neto": neto,
+            "mensaje": f"Liquidación #{liq_id}: ${neto:.2f} al banco.",
+        }
+
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al liquidar: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
