@@ -7,6 +7,7 @@ from slowapi.errors import RateLimitExceeded
 
 from app.core.config import validar_config
 from app.api.routes import router
+from app.api import pos  
 
 validar_config()
 
@@ -43,3 +44,4 @@ async def add_security_headers(request, call_next):
     return response
 
 app.include_router(router)
+app.include_router(pos.router, prefix="/api") 

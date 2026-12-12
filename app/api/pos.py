@@ -1,0 +1,216 @@
+# app/api/pos.py
+"""
+Endpoints del POS (panel React).
+
+Todos exigen el token firmado que devuelve POST /login (app/core/security.py).
+Leen y escriben el MISMO esquema que el agente: un pedido hecho en el POS
+y uno hecho por el bot deben ser indistinguibles.
+"""
+from typing import Optional
+
+import psycopg2
+from fastapi import APIRouter, Depends, Header, HTTPException
+
+from app.core.config import DATABASE_URL
+from app.core.security import verificar_token
+
+router = APIRouter()
+
+
+# ============================================================
+# AUTENTICACIÓN
+# ============================================================
+
+def usuario_actual(authorization: Optional[str] = Header(None)) -> dict:
+    """Valida el token y devuelve id, username, rol y ubicacion_id."""
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+
+    usuario_id = verificar_token(token)
+    if not usuario_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada. Vuelve a iniciar sesión.",
+        )
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute(
+            "SELECT id, username, rol, ubicacion_id FROM usuarios WHERE id = %s",
+            (usuario_id,),
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            raise HTTPException(status_code=401, detail="Usuario no encontrado.")
+        return {
+            "id": fila[0],
+            "username": fila[1],
+            "rol": fila[2],
+            "ubicacion_id": fila[3],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error validando la sesión: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+def ubicacion_permitida(usuario: dict, ubicacion_id: Optional[int]) -> int:
+    """
+    Superadmin: elige sede (por defecto la 1).
+    Admin: atado a su sede; si pide otra, 403.
+    """
+    if usuario["rol"] == "superadmin":
+        return int(ubicacion_id or 1)
+    if usuario["ubicacion_id"] is None:
+        raise HTTPException(status_code=403, detail="Tu usuario no tiene sede asignada.")
+    if ubicacion_id and int(ubicacion_id) != int(usuario["ubicacion_id"]):
+        raise HTTPException(status_code=403, detail="No puedes operar en otra sede.")
+    return int(usuario["ubicacion_id"])
+
+
+# ============================================================
+# PRODUCTOS
+# ============================================================
+
+_SQL_PRODUCTOS = """
+    SELECT
+        p.id,
+        p.nombre,
+        p.categoria,
+        p.disponible,
+        (
+            SELECT pu.precio
+            FROM precios_ubicacion pu
+            WHERE pu.producto_id = p.id
+              AND pu.variacion_id IS NULL
+              AND pu.ubicacion_id = %(ubic)s
+            LIMIT 1
+        ) AS precio,
+        (
+            SELECT json_agg(json_build_object(
+                       'id', v.id,
+                       'nombre_variacion', v.nombre_variacion,
+                       'precio', pv.precio
+                   ) ORDER BY v.id)
+            FROM variaciones_producto v
+            JOIN precios_ubicacion pv
+              ON pv.variacion_id = v.id
+             AND pv.ubicacion_id = %(ubic)s
+            WHERE v.producto_id = p.id
+        ) AS variaciones
+    FROM productos p
+    WHERE {condicion_producto}
+      AND EXISTS (
+          SELECT 1 FROM precios_ubicacion pux
+          WHERE pux.producto_id = p.id
+            AND pux.ubicacion_id = %(ubic)s
+            {condicion_precio}
+      )
+    ORDER BY p.categoria, p.nombre
+"""
+
+
+def _listar_productos(ubicacion_id: int, solo_disponibles: bool):
+    if solo_disponibles:
+        condicion_producto = "p.disponible = TRUE"
+        condicion_precio = "AND pux.disponible = TRUE"
+    else:
+        condicion_producto = "TRUE"
+        condicion_precio = ""
+
+    sql = _SQL_PRODUCTOS.format(
+        condicion_producto=condicion_producto,
+        condicion_precio=condicion_precio,
+    )
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute(sql, {"ubic": ubicacion_id})
+        filas = cursor.fetchall()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar productos: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+    resultado = []
+    for pid, nombre, categoria, disponible, precio, variaciones in filas:
+        variaciones_limpias = []
+        for v in (variaciones or []):
+            variaciones_limpias.append({
+                "id": v["id"],
+                "nombre_variacion": v["nombre_variacion"],
+                "precio": float(v["precio"]) if v["precio"] is not None else None,
+            })
+        resultado.append({
+            "id": pid,
+            "nombre": nombre,
+            "categoria": categoria,
+            "disponible": disponible,
+            "precio": float(precio) if precio is not None else None,
+            "variaciones": variaciones_limpias,
+        })
+    return resultado
+
+
+@router.get("/productos/disponibles")
+def productos_disponibles(
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    ubic = ubicacion_permitida(usuario, ubicacion_id)
+    return _listar_productos(ubic, solo_disponibles=True)
+
+
+@router.get("/productos/todos")
+def productos_todos(
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    ubic = ubicacion_permitida(usuario, ubicacion_id)
+    return _listar_productos(ubic, solo_disponibles=False)
+
+
+# ============================================================
+# UBICACIONES
+# ============================================================
+
+@router.get("/ubicaciones")
+def listar_ubicaciones(usuario: dict = Depends(usuario_actual)):
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        if usuario["rol"] == "superadmin":
+            cursor.execute("SELECT id, nombre FROM ubicaciones ORDER BY id")
+        else:
+            cursor.execute(
+                "SELECT id, nombre FROM ubicaciones WHERE id = %s",
+                (usuario["ubicacion_id"],),
+            )
+        return [{"id": f[0], "nombre": f[1]} for f in cursor.fetchall()]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar ubicaciones: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
