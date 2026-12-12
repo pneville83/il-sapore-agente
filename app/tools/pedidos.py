@@ -637,3 +637,272 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception: pass
+        
+# ============================================================
+# CREAR PEDIDO DESDE EL POS (cliente opcional, precios en servidor)
+# ============================================================
+
+def _metodo_desde_forma(forma):
+    """Traduce la etiqueta del POS ('Efectivo', 'Pedidos Ya'...) al método interno."""
+    f = (forma or "").strip().lower()
+    if not f:
+        return None
+    if "efectivo" in f:
+        return "efectivo"
+    if "transfer" in f:
+        return "transferencia"
+    if "tarjeta" in f:
+        return "tarjeta"
+    if "pedidos" in f:
+        return "pedidosya"
+    return None
+
+
+def _resolver_cliente_pos(cursor, datos, mz, villa, etapa):
+    """
+    Cliente opcional del POS. Solo crea/actualiza si hay whatsapp o identificación.
+    Nunca sobrescribe datos existentes: usa COALESCE.
+    """
+    if not datos:
+        return None
+
+    whatsapp = (datos.get("whatsapp") or "").strip() or None
+    identificacion = (datos.get("identificacion") or "").strip() or None
+    nombre = (datos.get("nombre") or "").strip() or None
+
+    if not whatsapp and not identificacion:
+        return None
+
+    if whatsapp:
+        cursor.execute("SELECT id FROM clientes WHERE whatsapp = %s LIMIT 1", (whatsapp,))
+        fila = cursor.fetchone()
+        if fila:
+            cliente_id = fila[0]
+            cursor.execute("""
+                UPDATE clientes
+                SET nombre = COALESCE(nombre, %s),
+                    identificacion = COALESCE(identificacion, %s),
+                    direccion_mz = COALESCE(direccion_mz, %s),
+                    direccion_villa = COALESCE(direccion_villa, %s),
+                    etapa = COALESCE(etapa, %s)
+                WHERE id = %s
+            """, (nombre, identificacion, mz, villa, etapa, cliente_id))
+            return cliente_id
+
+    cursor.execute("""
+        INSERT INTO clientes
+            (whatsapp, nombre, identificacion, direccion_mz, direccion_villa, etapa, confiable)
+        VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+        RETURNING id
+    """, (whatsapp, nombre, identificacion, mz, villa, etapa))
+    return cursor.fetchone()[0]
+
+
+def crear_pedido_pos(
+    items,
+    pagos,
+    ubicacion_id,
+    cliente_datos=None,
+    direccion_mz=None,
+    direccion_villa=None,
+    etapa=None,
+    observaciones="",
+):
+    """
+    Crea un pedido desde el POS.
+
+    - Precios SIEMPRE resueltos en el servidor contra precios_ubicacion.
+      Lo que mande el navegador (precio, total) se ignora.
+    - Cliente opcional.
+    - Registra una transacción por pago, topada al total: el vuelto no es venta.
+    - Todo en una sola transacción de base de datos.
+
+    OJO: la resolución de precios replica la de crear_pedido(). Si cambian las
+    reglas de precio, hay que cambiar las dos.
+    """
+    if not items:
+        return {"estado": "error", "mensaje": "El pedido no tiene productos."}
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        # 1. Cliente opcional
+        cliente_id = _resolver_cliente_pos(
+            cursor, cliente_datos, direccion_mz, direccion_villa, etapa
+        )
+
+        # 2. Etapa habilitada
+        if _etapa_deshabilitada(etapa, ubicacion_id, cursor):
+            conexion.rollback()
+            return {"estado": "etapa_no_habilitada",
+                    "mensaje": f"Hoy no hay despacho a la etapa '{etapa}'."}
+
+        # 3. Resolver items y precios en el servidor
+        items_resueltos = []
+        total = 0.0
+
+        for idx, item in enumerate(items):
+            producto_id = item.get("producto_id")
+            variacion_id = item.get("variacion_id")
+            nombre_variacion = item.get("nombre_variacion")
+            cantidad = int(item.get("cantidad") or 1)
+
+            if not producto_id or cantidad <= 0:
+                conexion.rollback()
+                return {"estado": "item_invalido", "mensaje": f"Item {idx} inválido."}
+
+            # Si el front manda solo el nombre de la variante, la resolvemos aquí
+            if variacion_id is None and nombre_variacion:
+                cursor.execute("""
+                    SELECT id FROM variaciones_producto
+                    WHERE producto_id = %s AND nombre_variacion = %s
+                    LIMIT 1
+                """, (producto_id, nombre_variacion))
+                fila_v = cursor.fetchone()
+                if not fila_v:
+                    conexion.rollback()
+                    return {"estado": "variacion_no_existe",
+                            "mensaje": f"La variante '{nombre_variacion}' de {producto_id} no existe."}
+                variacion_id = fila_v[0]
+
+            # Precio + disponibilidad (global y por sede), igual que consultar_inventario
+            if variacion_id is not None:
+                cursor.execute("""
+                    SELECT pu.precio, pu.disponible, p.disponible, p.nombre
+                    FROM precios_ubicacion pu
+                    JOIN productos p ON p.id = pu.producto_id
+                    WHERE pu.variacion_id = %s AND pu.ubicacion_id = %s
+                    LIMIT 1
+                """, (variacion_id, ubicacion_id))
+            else:
+                cursor.execute("""
+                    SELECT pu.precio, pu.disponible, p.disponible, p.nombre
+                    FROM precios_ubicacion pu
+                    JOIN productos p ON p.id = pu.producto_id
+                    WHERE pu.producto_id = %s
+                      AND pu.variacion_id IS NULL
+                      AND pu.ubicacion_id = %s
+                    LIMIT 1
+                """, (producto_id, ubicacion_id))
+
+            fila_precio = cursor.fetchone()
+            if not fila_precio:
+                conexion.rollback()
+                return {"estado": "precio_no_disponible",
+                        "mensaje": f"No hay precio para el producto {producto_id} en esta sede."}
+
+            precio, disponible_sede, disponible_global, nombre_producto = fila_precio
+
+            if not disponible_global or not disponible_sede:
+                conexion.rollback()
+                return {"estado": "producto_no_disponible",
+                        "mensaje": f"{nombre_producto} no está disponible hoy."}
+
+            precio_unitario = float(precio)
+            subtotal = precio_unitario * cantidad
+            total += subtotal
+
+            items_resueltos.append({
+                "producto_id": producto_id,
+                "variacion_id": variacion_id,
+                "nombre_variacion": nombre_variacion,
+                "cantidad": cantidad,
+                "precio_unitario": precio_unitario,
+            })
+
+        total = round(total, 2)
+
+        # 4. Validar que los pagos cubran el total ANTES de insertar nada
+        pagos_validos = []
+        suma_pagos = 0.0
+        for pago in (pagos or []):
+            metodo = _metodo_desde_forma(pago.get("forma_pago"))
+            monto = float(pago.get("monto") or 0)
+            if not metodo:
+                conexion.rollback()
+                return {"estado": "metodo_invalido",
+                        "mensaje": f"Forma de pago no reconocida: {pago.get('forma_pago')}"}
+            if monto <= 0:
+                continue
+            pagos_validos.append({"metodo": metodo, "monto": monto})
+            suma_pagos += monto
+
+        if suma_pagos + 0.01 < total:
+            conexion.rollback()
+            return {"estado": "pago_insuficiente",
+                    "mensaje": f"Faltan ${total - suma_pagos:.2f} por cobrar."}
+
+        metodos = sorted({p["metodo"] for p in pagos_validos})
+        metodo_pago = metodos[0] if len(metodos) == 1 else "mixto"
+
+        # 5. Insertar pedido
+        cursor.execute("""
+            INSERT INTO pedidos
+                (cliente_id, ubicacion_id, metodo_pago, total, estado,
+                 observaciones, direccion_mz, direccion_villa, etapa)
+            VALUES (%s, %s, %s, %s, 'Recibido', %s, %s, %s, %s)
+            RETURNING id
+        """, (
+            cliente_id, ubicacion_id, metodo_pago, total,
+            observaciones or "", direccion_mz, direccion_villa, etapa,
+        ))
+        pedido_id = cursor.fetchone()[0]
+
+        # 6. Detalles
+        for it in items_resueltos:
+            cursor.execute("""
+                INSERT INTO detalles_pedido
+                    (pedido_id, producto_id, variacion_id, cantidad,
+                     precio_unitario, nombre_variacion)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (
+                pedido_id, it["producto_id"], it["variacion_id"],
+                it["cantidad"], it["precio_unitario"], it["nombre_variacion"],
+            ))
+
+        # 7. Una transacción por pago, topada al total (el vuelto no es venta)
+        aplicado = 0.0
+        pagos_registrados = []
+        for pago in pagos_validos:
+            restante = round(total - aplicado, 2)
+            if restante <= 0:
+                break
+            monto_aplicado = round(min(pago["monto"], restante), 2)
+            cursor.execute("""
+                INSERT INTO transacciones
+                    (pedido_id, tipo, monto, descripcion, cuenta, ubicacion_id)
+                VALUES (%s, %s, %s, %s, 'POS', %s)
+            """, (
+                pedido_id, pago["metodo"], monto_aplicado,
+                f"Pago de pedido #{pedido_id} - {pago['metodo']}", ubicacion_id,
+            ))
+            pagos_registrados.append({"tipo": pago["metodo"], "monto": monto_aplicado})
+            aplicado += monto_aplicado
+
+        conexion.commit()
+
+        return {
+            "estado": "ok",
+            "pedido_id": pedido_id,
+            "total": total,
+            "metodo_pago": metodo_pago,
+            "cliente_id": cliente_id,
+            "pagos": pagos_registrados,
+            "items": items_resueltos,
+            "mensaje": f"Pedido #{pedido_id} creado. Total: ${total:.2f}.",
+        }
+
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        return {"estado": "error", "mensaje": f"Error al crear pedido: {e}"}
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass        

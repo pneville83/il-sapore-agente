@@ -13,6 +13,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 
 from app.core.config import DATABASE_URL
 from app.core.security import verificar_token
+from pydantic import BaseModel
+from typing import List
+from app.tools.pedidos import crear_pedido_pos
 
 router = APIRouter()
 
@@ -214,3 +217,52 @@ def listar_ubicaciones(usuario: dict = Depends(usuario_actual)):
             if conexion: conexion.close()
         except Exception:
             pass
+        
+class ItemPedido(BaseModel):
+    producto_id: int
+    cantidad: int = 1
+    variacion_id: Optional[int] = None
+    nombre_variacion: Optional[str] = None
+
+
+class PagoPedido(BaseModel):
+    forma_pago: str
+    monto: float
+
+
+class ClientePos(BaseModel):
+    nombre: Optional[str] = None
+    whatsapp: Optional[str] = None
+    identificacion: Optional[str] = None
+
+
+class PedidoPos(BaseModel):
+    productos: List[ItemPedido]
+    pagos: List[PagoPedido] = []
+    direccion_mz: Optional[str] = None
+    direccion_villa: Optional[str] = None
+    etapa: Optional[str] = None
+    observaciones: str = ""
+    cliente: Optional[ClientePos] = None
+    ubicacion_id: Optional[int] = None
+
+
+@router.post("/pedidos")
+def crear_pedido_pos_endpoint(body: PedidoPos, usuario: dict = Depends(usuario_actual)):
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+
+    resultado = crear_pedido_pos(
+        items=[i.model_dump() for i in body.productos],
+        pagos=[p.model_dump() for p in body.pagos],
+        ubicacion_id=ubic,
+        cliente_datos=body.cliente.model_dump() if body.cliente else None,
+        direccion_mz=body.direccion_mz,
+        direccion_villa=body.direccion_villa,
+        etapa=body.etapa,
+        observaciones=body.observaciones,
+    )
+
+    if resultado.get("estado") != "ok":
+        raise HTTPException(status_code=400, detail=resultado.get("mensaje", "No se pudo crear el pedido."))
+
+    return resultado        
