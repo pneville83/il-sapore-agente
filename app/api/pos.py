@@ -265,4 +265,151 @@ def crear_pedido_pos_endpoint(body: PedidoPos, usuario: dict = Depends(usuario_a
     if resultado.get("estado") != "ok":
         raise HTTPException(status_code=400, detail=resultado.get("mensaje", "No se pudo crear el pedido."))
 
-    return resultado        
+    return resultado
+
+# ============================================================
+# REPORTES
+# ============================================================
+
+@router.get("/reportes/resumen")
+def reporte_resumen(
+    fecha: Optional[str] = None,
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """
+    Resumen financiero del día para el POS.
+
+    - Admin: siempre su sede.
+    - Superadmin: la sede que pida; sin ubicacion_id devuelve todas juntas.
+    - Separar gastos de negocio de los personales: los personales NO
+      reducen la ganancia del negocio (son retiros del dueño).
+    """
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id          # None = todas las sedes
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        # Fecha del día (zona Ecuador)
+        cursor.execute("""
+            SELECT COALESCE(%s::date,
+                   (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)
+        """, (fecha,))
+        dia = cursor.fetchone()[0]
+
+        params = {"ubic": ubic, "fecha": dia}
+
+        # 1. Ventas del día
+        cursor.execute("""
+            SELECT COUNT(*), COALESCE(SUM(p.total), 0)
+            FROM pedidos p
+            WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+              AND (p.fecha AT TIME ZONE 'America/Guayaquil')::date = %(fecha)s
+              AND COALESCE(p.estado, '') <> 'Cancelado'
+        """, params)
+        num_pedidos, total_vendido = cursor.fetchone()
+
+        # 2. Costo de los productos vendidos
+        cursor.execute("""
+            SELECT COALESCE(SUM(d.cantidad * pu.costo), 0)
+            FROM pedidos p
+            JOIN detalles_pedido d ON d.pedido_id = p.id
+            JOIN precios_ubicacion pu
+              ON pu.producto_id = d.producto_id
+             AND pu.ubicacion_id = p.ubicacion_id
+             AND (
+                   (pu.variacion_id IS NULL AND d.variacion_id IS NULL)
+                   OR pu.variacion_id = d.variacion_id
+                 )
+            WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+              AND (p.fecha AT TIME ZONE 'America/Guayaquil')::date = %(fecha)s
+              AND COALESCE(p.estado, '') <> 'Cancelado'
+        """, params)
+        costo_productos = cursor.fetchone()[0]
+
+        # 3. Gastos separados por tipo
+        cursor.execute("""
+            SELECT tipo, COALESCE(SUM(monto), 0)
+            FROM gastos
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+              AND (fecha AT TIME ZONE 'America/Guayaquil')::date = %(fecha)s
+            GROUP BY tipo
+        """, params)
+        gastos = dict(cursor.fetchall())
+        gastos_negocio = gastos.get("negocio", 0)
+        gastos_personal = gastos.get("personal", 0)
+
+        # 4. Compras
+        cursor.execute("""
+            SELECT COALESCE(SUM(monto), 0)
+            FROM compras
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+              AND (fecha AT TIME ZONE 'America/Guayaquil')::date = %(fecha)s
+        """, params)
+        total_compras = cursor.fetchone()[0]
+
+        # 5. Cobros por método de pago
+        cursor.execute("""
+            SELECT t.tipo, COALESCE(SUM(t.monto), 0)
+            FROM transacciones t
+            JOIN pedidos p ON p.id = t.pedido_id
+            WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+              AND (p.fecha AT TIME ZONE 'America/Guayaquil')::date = %(fecha)s
+              AND COALESCE(p.estado, '') <> 'Cancelado'
+            GROUP BY t.tipo
+            ORDER BY t.tipo
+        """, params)
+        por_metodo = [
+            {
+                "tipo": tipo,
+                "monto": float(monto),
+                "es_caja": tipo in ("efectivo", "transferencia", "tarjeta"),
+            }
+            for tipo, monto in cursor.fetchall()
+        ]
+
+        venta = float(total_vendido)
+        costo = float(costo_productos)
+        bruta = venta - costo
+        neta = bruta - float(gastos_negocio) - float(total_compras)
+
+        return {
+            "fecha": dia.isoformat(),
+            "ubicacion_id": ubic,
+            "todas_las_sedes": ubic is None,
+            "ventas": {
+                "pedidos": num_pedidos,
+                "total": round(venta, 2),
+                "ticket_promedio": round(venta / num_pedidos, 2) if num_pedidos else 0,
+            },
+            "costo_productos": round(costo, 2),
+            "ganancia_bruta": round(bruta, 2),
+            "gastos": {
+                "negocio": float(gastos_negocio),
+                "personal": float(gastos_personal),
+            },
+            "compras": float(total_compras),
+            "ganancia_neta": round(neta, 2),
+            "por_metodo": por_metodo,
+            "caja_del_dia": round(
+                sum(m["monto"] for m in por_metodo if m["es_caja"]), 2
+            ),
+            "por_cobrar_plataformas": round(
+                sum(m["monto"] for m in por_metodo if not m["es_caja"]), 2
+            ),
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al generar el resumen: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass        

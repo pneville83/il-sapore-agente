@@ -670,7 +670,7 @@ def _resolver_cliente_pos(cursor, datos, mz, villa, etapa):
     identificacion = (datos.get("identificacion") or "").strip() or None
     nombre = (datos.get("nombre") or "").strip() or None
 
-    if not whatsapp and not identificacion:
+    if not whatsapp and not identificacion and not nombre:
         return None
 
     if whatsapp:
