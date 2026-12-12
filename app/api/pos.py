@@ -16,6 +16,7 @@ from app.core.security import verificar_token
 from pydantic import BaseModel
 from typing import List
 from app.tools.pedidos import crear_pedido_pos
+from app.tools.gastos import registrar_gasto
 
 router = APIRouter()
 
@@ -412,4 +413,44 @@ def reporte_resumen(
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception:
-            pass        
+            pass            
+
+class GastoPos(BaseModel):
+    descripcion: str
+    monto: float
+    tipo: str = "negocio"
+    metodo_pago: str = "efectivo"
+    ubicacion_id: Optional[int] = None
+
+
+_METODOS_GASTO = {
+    "efectivo": "efectivo",
+    "transferencia": "transferencia",
+    "tarjeta": "tarjeta",
+    "pedidos ya": "pedidosya",
+    "pedidosya": "pedidosya",
+}
+
+
+@router.post("/gastos")
+def crear_gasto_pos(body: GastoPos, usuario: dict = Depends(usuario_actual)):
+    """Registra un gasto del negocio o un retiro personal."""
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+
+    tipo = (body.tipo or "").strip().lower()
+    if tipo not in ("negocio", "personal"):
+        raise HTTPException(status_code=400, detail="El tipo debe ser 'negocio' o 'personal'.")
+
+    if not body.descripcion.strip():
+        raise HTTPException(status_code=400, detail="La descripción es obligatoria.")
+    if body.monto <= 0:
+        raise HTTPException(status_code=400, detail="El monto debe ser mayor que cero.")
+
+    metodo = _METODOS_GASTO.get((body.metodo_pago or "").strip().lower(), "efectivo")
+
+    resultado = registrar_gasto(body.descripcion.strip(), body.monto, tipo, metodo, ubic)
+
+    if isinstance(resultado, str):
+        raise HTTPException(status_code=400, detail=resultado)
+
+    return resultado           
