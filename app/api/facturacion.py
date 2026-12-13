@@ -178,8 +178,9 @@ def subir_certificado(body: CertificadoIn, usuario: dict = Depends(solo_superadm
     )
     titular = cert.subject.rfc4514_string()
 
-    p12_cifrado, nonce = cifrar(binario)
-    pwd_cifrada, _ = cifrar(body.password.encode())
+    # Cada cifrado con su propio nonce
+    p12_cifrado, nonce_p12 = cifrar(binario)
+    pwd_cifrada, nonce_pwd = cifrar(body.password.encode())
 
     conexion = None
     cursor = None
@@ -190,10 +191,12 @@ def subir_certificado(body: CertificadoIn, usuario: dict = Depends(solo_superadm
         cursor.execute("UPDATE certificados_firma SET activo = false WHERE activo = true")
         cursor.execute("""
             INSERT INTO certificados_firma
-                (nombre_archivo, p12_cifrado, iv, password_cifrada, fecha_vencimiento, activo)
-            VALUES (%s, %s, %s, %s, %s, true)
+                (nombre_archivo, p12_cifrado, iv, password_cifrada, iv_password,
+                 fecha_vencimiento, activo)
+            VALUES (%s, %s, %s, %s, %s, %s, true)
             RETURNING id
-        """, (body.nombre_archivo, p12_cifrado, nonce, pwd_cifrada, vencimiento))
+        """, (body.nombre_archivo, p12_cifrado, nonce_p12,
+              pwd_cifrada, nonce_pwd, vencimiento))
         certificado_id = cursor.fetchone()[0]
         conexion.commit()
 
@@ -217,7 +220,7 @@ def subir_certificado(body: CertificadoIn, usuario: dict = Depends(solo_superadm
         if conexion:
             try: conexion.rollback()
             except Exception: pass
-        raise HTTPException(status_code=500, detail=f"Error al guardar el certificado: {e}")
+        raise HTTPException(status_code=500, detail=f"Error al guardar el certificado: {type(e).__name__}: {e}")
     finally:
         try:
             if cursor: cursor.close()

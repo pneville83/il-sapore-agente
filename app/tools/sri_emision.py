@@ -55,14 +55,19 @@ def _config(cursor):
 
 def _certificado(cursor):
     cursor.execute("""
-        SELECT p12_cifrado, iv, password_cifrada
+        SELECT p12_cifrado, iv, password_cifrada, iv_password
         FROM certificados_firma WHERE activo = true ORDER BY id DESC LIMIT 1
     """)
     f = cursor.fetchone()
     if not f:
         raise ValueError("No hay un certificado activo cargado.")
+    if not f[3]:
+        raise ValueError(
+            "El certificado guardado está incompleto (contraseña sin IV). "
+            "Vuelve a subirlo desde Configuración."
+        )
     p12 = descifrar(bytes(f[0]), bytes(f[1]))
-    password = descifrar(bytes(f[2]), bytes(f[1])).decode()
+    password = descifrar(bytes(f[2]), bytes(f[3])).decode()
     return p12, password
 
 
@@ -271,7 +276,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
         if conexion:
             try: conexion.rollback()
             except Exception: pass
-        raise ValueError(f"Error al emitir la factura: {e}")
+        raise ValueError(f"Error al emitir la factura: {type(e).__name__}: {e}")
     finally:
         try:
             if cursor: cursor.close()
