@@ -94,8 +94,8 @@ def ubicacion_permitida(usuario: dict, ubicacion_id: Optional[int]) -> int:
 
 def _saldos_caja(cursor, ubic):
     """
-    Saldo por método: pagos y liquidaciones − gastos − compras.
-    Incluye las transacciones sin pedido (movimientos de liquidación).
+    Saldo por método: pagos + liquidaciones + aportes − gastos − compras.
+    Los aportes son efectivo que entra a la caja (cambio inicial, refuerzo).
     """
     cursor.execute("""
         SELECT t.tipo, COALESCE(SUM(t.monto), 0)
@@ -121,7 +121,14 @@ def _saldos_caja(cursor, ubic):
     """, {"ubic": ubic})
     compras = dict(cursor.fetchall())
 
-    return {
+    cursor.execute("""
+        SELECT COALESCE(SUM(monto), 0)
+        FROM caja_aportes
+        WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+    """, {"ubic": ubic})
+    aportes = float(cursor.fetchone()[0])
+
+    saldos = {
         metodo: round(
             float(ingresos.get(metodo, 0))
             - float(gastos.get(metodo, 0))
@@ -130,6 +137,9 @@ def _saldos_caja(cursor, ubic):
         )
         for metodo in ("efectivo", "transferencia", "tarjeta", "pedidosya")
     }
+
+    saldos["efectivo"] = round(saldos["efectivo"] + aportes, 2)
+    return saldos
 
 
 # ============================================================
@@ -994,4 +1004,104 @@ def crear_compra_pos(body: CompraPos, usuario: dict = Depends(usuario_actual)):
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception:
-            pass        
+            pass      
+
+# ============================================================
+# APORTES DE EFECTIVO (fondo de caja / cambio)
+# ============================================================
+
+class AporteCaja(BaseModel):
+    monto: float
+    notas: Optional[str] = None
+    ubicacion_id: Optional[int] = None
+
+
+@router.post("/caja/aportes")
+def crear_aporte(body: AporteCaja, usuario: dict = Depends(usuario_actual)):
+    """
+    Registra efectivo que ENTRA a la caja: cambio inicial o refuerzo.
+    No es una venta, así que no afecta la ganancia ni la caja del día:
+    solo aumenta el efectivo disponible para gastar.
+    """
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+
+    monto = round(float(body.monto or 0), 2)
+    if monto <= 0:
+        raise HTTPException(status_code=400, detail="El monto debe ser mayor que cero.")
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            INSERT INTO caja_aportes (ubicacion_id, monto, notas)
+            VALUES (%s, %s, %s)
+            RETURNING id, fecha
+        """, (ubic, monto, body.notas))
+        aporte_id, fecha = cursor.fetchone()
+        conexion.commit()
+
+        saldo_efectivo = _saldos_caja(cursor, ubic).get("efectivo", 0)
+
+        return {
+            "estado": "ok",
+            "aporte_id": aporte_id,
+            "fecha": fecha.isoformat(),
+            "monto": monto,
+            "efectivo_disponible": saldo_efectivo,
+            "mensaje": f"Aporte #{aporte_id} registrado: ${monto:.2f}. Efectivo en caja: ${saldo_efectivo:.2f}.",
+        }
+
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al registrar el aporte: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+@router.get("/caja/aportes")
+def listar_aportes(
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Últimos aportes de efectivo (para mostrarlos en el panel)."""
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT id, fecha, monto, notas
+            FROM caja_aportes
+            WHERE (%(ubic)s IS NULL OR ubicacion_id = %(ubic)s)
+            ORDER BY fecha DESC LIMIT 20
+        """, {"ubic": ubic})
+        return [
+            {"id": f[0], "fecha": f[1].isoformat(), "monto": float(f[2]), "notas": f[3]}
+            for f in cursor.fetchall()
+        ]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar aportes: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass          
