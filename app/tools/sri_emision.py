@@ -3,11 +3,17 @@
 Emite una factura electrónica contra el sri-core-service.
 
 Toma un pedido, sus detalles y sus pagos, arma el payload que espera el motor,
-llama al SRI y guarda el resultado en la tabla facturas.
+llama al SRI y guarda el resultado (incluido el XML autorizado) en facturas.
+
+La serie se resuelve por sede + punto de emisión:
+    Villas del Rey caja 1 -> 001-001
+    Villas del Rey caja 2 -> 001-002
+    La Joya               -> 002-001
+Cada serie tiene su propio secuencial.
 """
 import base64
 import os
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 
 import psycopg2
@@ -53,6 +59,23 @@ def _config(cursor):
     }
 
 
+def _punto_emision(cursor, ubicacion_id):
+    """Serie (establecimiento + punto de emisión) de esa sede."""
+    cursor.execute("""
+        SELECT codigo_estab, pto_emi, direccion
+        FROM puntos_emision
+        WHERE ubicacion_id = %s AND activo = true
+        ORDER BY pto_emi
+        LIMIT 1
+    """, (ubicacion_id,))
+    fila = cursor.fetchone()
+    if not fila:
+        raise ValueError(
+            f"La sede {ubicacion_id} no tiene un punto de emisión configurado."
+        )
+    return {"codigo_estab": fila[0], "pto_emi": fila[1], "direccion": fila[2]}
+
+
 def _certificado(cursor):
     cursor.execute("""
         SELECT p12_cifrado, iv, password_cifrada, iv_password
@@ -71,15 +94,15 @@ def _certificado(cursor):
     return p12, password
 
 
-def _siguiente_secuencial(cursor, ubicacion_id, tipo_doc="01"):
-    """Incremento atómico: devuelve el número a usar."""
+def _siguiente_secuencial(cursor, ubicacion_id, pto_emi, tipo_doc="01"):
+    """Incremento atómico por serie (ubicación + punto de emisión + tipo)."""
     cursor.execute("""
-        INSERT INTO secuenciales (ubicacion_id, tipo_doc, ultimo_numero)
-        VALUES (%s, %s, 1)
-        ON CONFLICT (ubicacion_id, tipo_doc)
+        INSERT INTO secuenciales (ubicacion_id, pto_emi, tipo_doc, ultimo_numero)
+        VALUES (%s, %s, %s, 1)
+        ON CONFLICT (ubicacion_id, pto_emi, tipo_doc)
         DO UPDATE SET ultimo_numero = secuenciales.ultimo_numero + 1, updated_at = now()
         RETURNING ultimo_numero
-    """, (ubicacion_id, tipo_doc))
+    """, (ubicacion_id, pto_emi, tipo_doc))
     return cursor.fetchone()[0]
 
 
@@ -155,14 +178,20 @@ def _pagos(cursor, pedido_id, importe, metodo_pedido=None):
 def _comprador(tipo_identificacion, identificacion, nombre_factura, email):
     tipo = (tipo_identificacion or "consumidor_final").strip().lower()
     if tipo == "consumidor_final":
-        return {"tipoId": "07", "identificacion": CONSUMIDOR_FINAL_ID,
-                "razonSocial": "CONSUMIDOR FINAL"}
+        return {
+            "tipoId": "07",
+            "identificacion": CONSUMIDOR_FINAL_ID,
+            "razonSocial": "CONSUMIDOR FINAL",
+        }
     if tipo not in TIPO_ID:
         raise ValueError("Tipo de identificación inválido.")
     if not identificacion or not nombre_factura:
         raise ValueError("Para facturar con datos necesitas identificación y nombre.")
-    return {"tipoId": TIPO_ID[tipo], "identificacion": identificacion.strip(),
-            "razonSocial": nombre_factura.strip()}
+    return {
+        "tipoId": TIPO_ID[tipo],
+        "identificacion": identificacion.strip(),
+        "razonSocial": nombre_factura.strip(),
+    }
 
 
 def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identificacion=None,
@@ -185,20 +214,24 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             raise ValueError(f"El pedido #{pedido_id} no existe.")
         _, total_pedido, ubicacion_id, estado, metodo_pedido = pedido
 
+        if (estado or "").lower() == "cancelado":
+            raise ValueError("No se puede facturar un pedido cancelado.")
+
         cursor.execute("SELECT id, numero FROM facturas WHERE pedido_id = %s", (pedido_id,))
         ya = cursor.fetchone()
         if ya:
             raise ValueError(f"El pedido #{pedido_id} ya tiene factura {ya[1]}.")
 
         cfg = _config(cursor)
+        punto = _punto_emision(cursor, ubicacion_id)
         p12, password = _certificado(cursor)
         detalles, base, iva, importe = _detalles_y_totales(cursor, pedido_id, cfg["iva_tarifa"])
         pagos, pago_inferido = _pagos(cursor, pedido_id, importe, metodo_pedido)
         comprador = _comprador(tipo_identificacion, identificacion, nombre_factura, email)
-        secuencial = _siguiente_secuencial(cursor, ubicacion_id)
+        secuencial = _siguiente_secuencial(cursor, ubicacion_id, punto["pto_emi"])
         conexion.commit()
 
-        numero = f"{cfg['estab']}-{cfg['pto_emi']}-{secuencial:09d}"
+        numero = f"{punto['codigo_estab']}-{punto['pto_emi']}-{secuencial:09d}"
 
         payload = {
             "p12Base64": base64.b64encode(p12).decode(),
@@ -210,9 +243,9 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
                 "razonSocial": cfg["razon_social"],
                 "nombreComercial": cfg["nombre_comercial"] or cfg["razon_social"],
                 "ruc": cfg["ruc"],
-                "estab": cfg["estab"],
-                "ptoEmi": cfg["pto_emi"],
-                "direccion": cfg["direccion"],
+                "estab": punto["codigo_estab"],
+                "ptoEmi": punto["pto_emi"],
+                "direccion": punto["direccion"],
                 "obligado": "SI" if cfg["obligado_contab"] else "NO",
             },
             "comprador": comprador,
@@ -224,7 +257,9 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "detalles": detalles,
         }
 
-        respuesta = requests.post(f"{SRI_CORE_URL}/api/v1/factura", json=payload, timeout=TIMEOUT)
+        respuesta = requests.post(
+            f"{SRI_CORE_URL}/api/v1/factura", json=payload, timeout=TIMEOUT
+        )
 
         try:
             datos = respuesta.json()
@@ -263,6 +298,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "factura_id": factura_id,
             "pedido_id": pedido_id,
             "numero": numero,
+            "serie": f"{punto['codigo_estab']}-{punto['pto_emi']}",
             "clave_acceso": datos.get("claveAcceso"),
             "estado_sri": estado_sri,
             "ambiente": cfg["ambiente"],
@@ -275,7 +311,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "errores": datos.get("errores"),
         }
 
-    except ValueError as e:
+    except ValueError:
         if conexion:
             try: conexion.rollback()
             except Exception: pass
