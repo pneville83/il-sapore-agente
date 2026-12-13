@@ -275,6 +275,7 @@ class SecuencialIn(BaseModel):
     tipo_doc: str = "01"
     ultimo_numero: int
     ubicacion_id: int = 1
+    pto_emi: str = "001"
 
 
 @router.get("/config/secuenciales")
@@ -285,14 +286,14 @@ def listar_secuenciales(usuario: dict = Depends(usuario_actual)):
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
         cursor.execute("""
-            SELECT s.ubicacion_id, u.nombre, s.tipo_doc, s.ultimo_numero
+            SELECT s.ubicacion_id, u.nombre, s.pto_emi, s.tipo_doc, s.ultimo_numero
             FROM secuenciales s
             LEFT JOIN ubicaciones u ON u.id = s.ubicacion_id
-            ORDER BY s.ubicacion_id, s.tipo_doc
+            ORDER BY s.ubicacion_id, s.pto_emi, s.tipo_doc
         """)
         return [
-            {"ubicacion_id": f[0], "ubicacion": f[1], "tipo_doc": f[2],
-             "ultimo_numero": f[3], "siguiente": f[3] + 1}
+            {"ubicacion_id": f[0], "ubicacion": f[1], "pto_emi": f[2],
+             "tipo_doc": f[3], "ultimo_numero": f[4], "siguiente": f[4] + 1}
             for f in cursor.fetchall()
         ]
     except Exception as e:
@@ -307,7 +308,7 @@ def listar_secuenciales(usuario: dict = Depends(usuario_actual)):
 
 @router.put("/config/secuenciales")
 def fijar_secuencial(body: SecuencialIn, usuario: dict = Depends(solo_superadmin)):
-    """Permite arrancar desde un número específico (por ejemplo, al pasar a producción)."""
+    """Permite arrancar una serie desde un número específico."""
     if body.ultimo_numero < 0:
         raise HTTPException(status_code=400, detail="El secuencial no puede ser negativo.")
 
@@ -317,12 +318,12 @@ def fijar_secuencial(body: SecuencialIn, usuario: dict = Depends(solo_superadmin
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
         cursor.execute("""
-            INSERT INTO secuenciales (ubicacion_id, tipo_doc, ultimo_numero)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (ubicacion_id, tipo_doc)
+            INSERT INTO secuenciales (ubicacion_id, pto_emi, tipo_doc, ultimo_numero)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (ubicacion_id, pto_emi, tipo_doc)
             DO UPDATE SET ultimo_numero = EXCLUDED.ultimo_numero, updated_at = now()
             RETURNING ultimo_numero
-        """, (body.ubicacion_id, body.tipo_doc, body.ultimo_numero))
+        """, (body.ubicacion_id, body.pto_emi, body.tipo_doc, body.ultimo_numero))
         ultimo = cursor.fetchone()[0]
         conexion.commit()
         return {"estado": "ok", "ultimo_numero": ultimo, "siguiente": ultimo + 1}
@@ -331,6 +332,168 @@ def fijar_secuencial(body: SecuencialIn, usuario: dict = Depends(solo_superadmin
             try: conexion.rollback()
             except Exception: pass
         raise HTTPException(status_code=500, detail=f"Error al fijar el secuencial: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+# ============================================================
+# PUNTOS DE EMISIÓN (series)
+# ============================================================
+
+class PuntoEmisionIn(BaseModel):
+    ubicacion_id: int
+    codigo_estab: str = "001"
+    pto_emi: str = "001"
+    direccion: str
+
+
+@router.get("/config/puntos-emision")
+def listar_puntos(usuario: dict = Depends(usuario_actual)):
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT p.id, p.ubicacion_id, u.nombre, p.codigo_estab, p.pto_emi,
+                   p.direccion, p.activo,
+                   (SELECT s.ultimo_numero FROM secuenciales s
+                     WHERE s.ubicacion_id = p.ubicacion_id
+                       AND s.pto_emi = p.pto_emi
+                       AND s.tipo_doc = '01')
+            FROM puntos_emision p
+            LEFT JOIN ubicaciones u ON u.id = p.ubicacion_id
+            ORDER BY p.codigo_estab, p.pto_emi
+        """)
+        return [
+            {"id": f[0], "ubicacion_id": f[1], "ubicacion": f[2],
+             "codigo_estab": f[3], "pto_emi": f[4], "direccion": f[5],
+             "activo": f[6], "ultimo_factura": f[7]}
+            for f in cursor.fetchall()
+        ]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar puntos de emisión: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+@router.post("/config/puntos-emision")
+def crear_punto(body: PuntoEmisionIn, usuario: dict = Depends(solo_superadmin)):
+    """Agrega una serie nueva (por ejemplo, una segunda caja 001-002)."""
+    for valor, nombre in ((body.codigo_estab, "establecimiento"), (body.pto_emi, "punto de emisión")):
+        if not valor.strip().isdigit() or len(valor.strip()) != 3:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El {nombre} debe tener 3 dígitos (ej: 001).",
+            )
+    if not body.direccion.strip():
+        raise HTTPException(status_code=400, detail="La dirección del establecimiento es obligatoria.")
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            INSERT INTO puntos_emision (ubicacion_id, codigo_estab, pto_emi, direccion, activo)
+            VALUES (%s, %s, %s, %s, true)
+            RETURNING id
+        """, (body.ubicacion_id, body.codigo_estab.strip(),
+              body.pto_emi.strip(), body.direccion.strip()))
+        punto_id = cursor.fetchone()[0]
+        conexion.commit()
+        return {
+            "estado": "ok",
+            "punto_id": punto_id,
+            "serie": f"{body.codigo_estab.strip()}-{body.pto_emi.strip()}",
+            "mensaje": "Punto de emisión creado.",
+        }
+    except psycopg2.errors.UniqueViolation:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=400, detail="Esa sede ya tiene ese punto de emisión.")
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al crear el punto de emisión: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+@router.put("/config/puntos-emision/{punto_id}")
+def actualizar_punto(punto_id: int, body: PuntoEmisionIn, usuario: dict = Depends(solo_superadmin)):
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            UPDATE puntos_emision
+            SET codigo_estab = %s, pto_emi = %s, direccion = %s
+            WHERE id = %s
+            RETURNING id
+        """, (body.codigo_estab.strip(), body.pto_emi.strip(), body.direccion.strip(), punto_id))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Punto de emisión no encontrado.")
+        conexion.commit()
+        return {"estado": "ok", "mensaje": "Punto de emisión actualizado."}
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al actualizar el punto de emisión: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+@router.delete("/config/puntos-emision/{punto_id}")
+def desactivar_punto(punto_id: int, usuario: dict = Depends(solo_superadmin)):
+    """No se borra: se desactiva, porque las facturas lo referencian."""
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            UPDATE puntos_emision SET activo = false WHERE id = %s RETURNING id
+        """, (punto_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Punto de emisión no encontrado.")
+        conexion.commit()
+        return {"estado": "ok", "mensaje": "Punto de emisión desactivado."}
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al desactivar: {e}")
     finally:
         try:
             if cursor: cursor.close()
