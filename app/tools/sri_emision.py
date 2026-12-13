@@ -237,8 +237,9 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             INSERT INTO facturas
                 (pedido_id, numero, tipo_identificacion, identificacion, nombre_factura,
                  email, subtotal, iva, total, estado, origen, clave_acceso,
-                 numero_autorizacion, fecha_autorizacion, estado_sri, ambiente, error_sri)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 numero_autorizacion, fecha_autorizacion, estado_sri, ambiente,
+                 error_sri, xml_firmado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
         """, (
             pedido_id, numero,
@@ -252,6 +253,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             estado_sri,
             cfg["ambiente"],
             None if datos.get("success") else str(datos.get("errores"))[:1000],
+            datos.get("xmlFirmado"),
         ))
         factura_id = cursor.fetchone()[0]
         conexion.commit()
