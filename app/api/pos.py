@@ -1105,3 +1105,100 @@ def listar_aportes(
             if conexion: conexion.close()
         except Exception:
             pass          
+        
+# ============================================================
+# MOVIMIENTOS (historial con filtros reales)
+# ============================================================
+
+@router.get("/movimientos")
+def listar_movimientos(
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    metodo: Optional[str] = None,
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """
+    Historial de transacciones filtrable por fecha y método.
+    `metodo` filtra por transacciones.tipo (efectivo, transferencia,
+    tarjeta, pedidosya). Los movimientos de liquidación tienen
+    pedido_id NULL y se incluyen igual.
+    """
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        condiciones = ["(%(ubic)s IS NULL OR COALESCE(t.ubicacion_id, p.ubicacion_id) = %(ubic)s)"]
+        params = {"ubic": ubic, "desde": desde, "hasta": hasta, "metodo": metodo}
+
+        if desde:
+            condiciones.append("(t.fecha AT TIME ZONE 'America/Guayaquil')::date >= %(desde)s::date")
+        if hasta:
+            condiciones.append("(t.fecha AT TIME ZONE 'America/Guayaquil')::date <= %(hasta)s::date")
+        if metodo:
+            condiciones.append("t.tipo = %(metodo)s")
+
+        where = " AND ".join(condiciones)
+
+        cursor.execute(f"""
+            SELECT t.id, t.fecha, t.descripcion, t.cuenta, t.tipo, t.monto,
+                   t.pedido_id, p.direccion_mz, p.direccion_villa, p.observaciones
+            FROM transacciones t
+            LEFT JOIN pedidos p ON p.id = t.pedido_id
+            WHERE {where}
+            ORDER BY t.fecha DESC
+            LIMIT 200
+        """, params)
+        filas = cursor.fetchall()
+
+        pedido_ids = sorted({f[6] for f in filas if f[6]})
+        productos_por_pedido = {}
+        if pedido_ids:
+            cursor.execute("""
+                SELECT d.pedido_id, d.cantidad, pr.nombre, d.nombre_variacion
+                FROM detalles_pedido d
+                LEFT JOIN productos pr ON pr.id = d.producto_id
+                WHERE d.pedido_id = ANY(%s)
+                ORDER BY d.id
+            """, (pedido_ids,))
+            for pedido_id, cantidad, nombre, variacion in cursor.fetchall():
+                productos_por_pedido.setdefault(pedido_id, []).append({
+                    "cantidad": cantidad,
+                    "nombre": nombre,
+                    "nombre_variacion": variacion,
+                })
+
+        return [
+            {
+                "id": f[0],
+                "fecha": f[1].isoformat(),
+                "descripcion": f[2],
+                "cuenta": f[3],
+                "tipo": f[4],
+                "monto": float(f[5]),
+                "pedido_id": f[6],
+                "direccion_mz": f[7],
+                "direccion_villa": f[8],
+                "observaciones": f[9],
+                "productos": productos_por_pedido.get(f[6], []),
+            }
+            for f in filas
+        ]
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar movimientos: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass        
