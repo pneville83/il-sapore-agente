@@ -3,55 +3,37 @@
 Configuración de facturación electrónica: emisor, ambiente, secuenciales
 y certificado .p12 cifrado.
 
-No factura todavía: eso vive en otro módulo y usa estas piezas.
+No emite comprobantes: eso vive en app/tools/sri_emision.py.
 """
 import base64
-import hashlib
 import os
 from datetime import date
 from typing import Optional
 
 import psycopg2
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import pkcs12
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.api.pos import usuario_actual
+from app.core.certificados import cifrar
 from app.core.config import DATABASE_URL
 
 router = APIRouter()
 
-CERT_SECRET = os.getenv("CERT_SECRET", "")
 OID_RUC = "2.5.4.97"
 
 
 # ============================================================
-# CIFRADO
+# AUTORIZACIÓN
 # ============================================================
-
-def _clave_cifrado() -> bytes:
-    if not CERT_SECRET:
-        raise HTTPException(
-            status_code=500,
-            detail="CERT_SECRET no está configurado en el servidor.",
-        )
-    return hashlib.sha256(CERT_SECRET.encode()).digest()
-
-
-def cifrar(datos: bytes):
-    """AES-256-GCM: devuelve (cifrado, nonce)."""
-    nonce = os.urandom(12)
-    return AESGCM(_clave_cifrado()).encrypt(nonce, datos, None), nonce
-
-
-def descifrar(cifrado: bytes, nonce: bytes) -> bytes:
-    return AESGCM(_clave_cifrado()).decrypt(nonce, cifrado, None)
-
 
 def solo_superadmin(usuario: dict = Depends(usuario_actual)) -> dict:
     if usuario["rol"] != "superadmin":
-        raise HTTPException(status_code=403, detail="Solo el superadmin puede cambiar la configuración de facturación.")
+        raise HTTPException(
+            status_code=403,
+            detail="Solo el superadmin puede cambiar la configuración de facturación.",
+        )
     return usuario
 
 
@@ -114,7 +96,9 @@ def actualizar_config(body: ConfigFacturacion, usuario: dict = Depends(solo_supe
 
     if "ambiente" in datos and datos["ambiente"] not in ("1", "2"):
         raise HTTPException(status_code=400, detail="El ambiente debe ser '1' (pruebas) o '2' (producción).")
-    if "regimen" in datos and datos["regimen"] not in ("general", "rimpe_emprendedor", "rimpe_negocio_popular"):
+    if "regimen" in datos and datos["regimen"] not in (
+        "general", "rimpe_emprendedor", "rimpe_negocio_popular"
+    ):
         raise HTTPException(status_code=400, detail="Régimen inválido.")
 
     columnas = ", ".join(f"{k} = %s" for k in datos)
@@ -166,7 +150,7 @@ class CertificadoIn(BaseModel):
 
 @router.post("/config/certificado")
 def subir_certificado(body: CertificadoIn, usuario: dict = Depends(solo_superadmin)):
-    """Valida el .p12, lo cifra y lo guarda. Devuelve su vencimiento."""
+    """Valida el .p12, lo cifra con AES-256-GCM y lo guarda."""
     try:
         binario = base64.b64decode(body.p12_base64)
     except Exception:

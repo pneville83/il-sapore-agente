@@ -1,0 +1,280 @@
+# app/tools/sri_emision.py
+"""
+Emite una factura electrónica contra el sri-core-service.
+
+Toma un pedido, sus detalles y sus pagos, arma el payload que espera el motor,
+llama al SRI y guarda el resultado en la tabla facturas.
+"""
+import base64
+import os
+from datetime import date, datetime
+from decimal import Decimal
+
+import psycopg2
+import psycopg2.extras
+import requests
+
+from app.core.certificados import descifrar
+from app.core.config import DATABASE_URL
+
+SRI_CORE_URL = os.getenv("SRI_CORE_URL", "").rstrip("/")
+TIMEOUT = 90
+
+FORMA_PAGO = {
+    "efectivo": "01",
+    "transferencia": "20",
+    "tarjeta": "19",
+    "pedidosya": "20",
+}
+
+TIPO_ID = {
+    "ruc": "04",
+    "cedula": "05",
+    "pasaporte": "06",
+    "consumidor_final": "07",
+}
+
+CONSUMIDOR_FINAL_ID = "9999999999999"
+
+
+def _config(cursor):
+    cursor.execute("""
+        SELECT ruc, razon_social, nombre_comercial, direccion, estab, pto_emi,
+               regimen, obligado_contab, ambiente, iva_tarifa
+        FROM facturacion_config WHERE activo = true ORDER BY id DESC LIMIT 1
+    """)
+    f = cursor.fetchone()
+    if not f:
+        raise ValueError("No hay configuración de facturación activa.")
+    return {
+        "ruc": f[0], "razon_social": f[1], "nombre_comercial": f[2],
+        "direccion": f[3], "estab": f[4], "pto_emi": f[5], "regimen": f[6],
+        "obligado_contab": f[7], "ambiente": f[8], "iva_tarifa": float(f[9]),
+    }
+
+
+def _certificado(cursor):
+    cursor.execute("""
+        SELECT p12_cifrado, iv, password_cifrada
+        FROM certificados_firma WHERE activo = true ORDER BY id DESC LIMIT 1
+    """)
+    f = cursor.fetchone()
+    if not f:
+        raise ValueError("No hay un certificado activo cargado.")
+    p12 = descifrar(bytes(f[0]), bytes(f[1]))
+    password = descifrar(bytes(f[2]), bytes(f[1])).decode()
+    return p12, password
+
+
+def _siguiente_secuencial(cursor, ubicacion_id, tipo_doc="01"):
+    """Incremento atómico: devuelve el número a usar."""
+    cursor.execute("""
+        INSERT INTO secuenciales (ubicacion_id, tipo_doc, ultimo_numero)
+        VALUES (%s, %s, 1)
+        ON CONFLICT (ubicacion_id, tipo_doc)
+        DO UPDATE SET ultimo_numero = secuenciales.ultimo_numero + 1, updated_at = now()
+        RETURNING ultimo_numero
+    """, (ubicacion_id, tipo_doc))
+    return cursor.fetchone()[0]
+
+
+def _detalles_y_totales(cursor, pedido_id, iva_tarifa):
+    """Devuelve (detalles, base, iva, importe) con precios SIN IVA."""
+    cursor.execute("""
+        SELECT d.producto_id, pr.nombre, d.nombre_variacion, d.cantidad, d.precio_unitario
+        FROM detalles_pedido d
+        LEFT JOIN productos pr ON pr.id = d.producto_id
+        WHERE d.pedido_id = %s
+        ORDER BY d.id
+    """, (pedido_id,))
+    filas = cursor.fetchall()
+    if not filas:
+        raise ValueError("El pedido no tiene productos.")
+
+    factor = 1 + iva_tarifa / 100
+    detalles = []
+    base = 0.0
+
+    for producto_id, nombre, variacion, cantidad, precio in filas:
+        unit_sin = round(float(precio) / factor, 2)
+        total_linea = round(unit_sin * int(cantidad), 2)
+        detalles.append({
+            "codigo": str(producto_id),
+            "descripcion": (nombre or "Producto") + (f" {variacion}" if variacion else ""),
+            "cantidad": int(cantidad),
+            "precioUnitario": unit_sin,
+            "total": total_linea,
+            "ivaCodigo": "4",
+            "ivaTarifa": iva_tarifa,
+            "ivaValor": round(total_linea * iva_tarifa / 100, 2),
+        })
+        base += total_linea
+
+    base = round(base, 2)
+    iva = round(base * iva_tarifa / 100, 2)
+    importe = round(base + iva, 2)
+    return detalles, base, iva, importe
+
+
+def _pagos(cursor, pedido_id, importe):
+    cursor.execute("""
+        SELECT tipo, monto FROM transacciones
+        WHERE pedido_id = %s ORDER BY id
+    """, (pedido_id,))
+    filas = cursor.fetchall()
+    if not filas:
+        raise ValueError("El pedido no tiene pagos registrados.")
+
+    pagos = []
+    for tipo, monto in filas:
+        codigo = FORMA_PAGO.get((tipo or "").lower())
+        if not codigo:
+            raise ValueError(f"Método de pago sin código SRI: {tipo}")
+        pagos.append({"formaPago": codigo, "total": round(float(monto), 2)})
+
+    # La suma debe ser exactamente el importe: se ajusta el último pago
+    diferencia = round(importe - sum(p["total"] for p in pagos), 2)
+    if abs(diferencia) >= 0.01:
+        pagos[-1]["total"] = round(pagos[-1]["total"] + diferencia, 2)
+
+    return pagos
+
+
+def _comprador(tipo_identificacion, identificacion, nombre_factura, email):
+    tipo = (tipo_identificacion or "consumidor_final").strip().lower()
+    if tipo == "consumidor_final":
+        return {"tipoId": "07", "identificacion": CONSUMIDOR_FINAL_ID,
+                "razonSocial": "CONSUMIDOR FINAL"}
+    if tipo not in TIPO_ID:
+        raise ValueError("Tipo de identificación inválido.")
+    if not identificacion or not nombre_factura:
+        raise ValueError("Para facturar con datos necesitas identificación y nombre.")
+    return {"tipoId": TIPO_ID[tipo], "identificacion": identificacion.strip(),
+            "razonSocial": nombre_factura.strip()}
+
+
+def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identificacion=None,
+                   nombre_factura=None, email=None, origen="pos"):
+    if not SRI_CORE_URL:
+        raise ValueError("SRI_CORE_URL no está configurado en el servidor.")
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        cursor.execute("""
+            SELECT p.id, p.total, p.ubicacion_id, p.estado
+            FROM pedidos p WHERE p.id = %s
+        """, (pedido_id,))
+        pedido = cursor.fetchone()
+        if not pedido:
+            raise ValueError(f"El pedido #{pedido_id} no existe.")
+        _, total_pedido, ubicacion_id, estado = pedido
+        if (estado or "").lower() == "cancelado":
+            raise ValueError("No se puede facturar un pedido cancelado.")
+
+        cursor.execute("SELECT id, numero FROM facturas WHERE pedido_id = %s", (pedido_id,))
+        ya = cursor.fetchone()
+        if ya:
+            raise ValueError(f"El pedido #{pedido_id} ya tiene factura {ya[1]}.")
+
+        cfg = _config(cursor)
+        p12, password = _certificado(cursor)
+        detalles, base, iva, importe = _detalles_y_totales(cursor, pedido_id, cfg["iva_tarifa"])
+        pagos = _pagos(cursor, pedido_id, importe)
+        comprador = _comprador(tipo_identificacion, identificacion, nombre_factura, email)
+        secuencial = _siguiente_secuencial(cursor, ubicacion_id)
+        conexion.commit()
+
+        numero = f"{cfg['estab']}-{cfg['pto_emi']}-{secuencial:09d}"
+
+        payload = {
+            "p12Base64": base64.b64encode(p12).decode(),
+            "p12Password": password,
+            "ambiente": cfg["ambiente"],
+            "fechaEmision": date.today().strftime("%d/%m/%Y"),
+            "secuencial": f"{secuencial:09d}",
+            "emisor": {
+                "razonSocial": cfg["razon_social"],
+                "nombreComercial": cfg["nombre_comercial"] or cfg["razon_social"],
+                "ruc": cfg["ruc"],
+                "estab": cfg["estab"],
+                "ptoEmi": cfg["pto_emi"],
+                "direccion": cfg["direccion"],
+                "obligado": "SI" if cfg["obligado_contab"] else "NO",
+            },
+            "comprador": comprador,
+            "totalSinImpuestos": base,
+            "totalDescuento": 0.00,
+            "importeTotal": importe,
+            "pagos": pagos,
+            "impuestos": [{"codigoPorcentaje": "4", "baseImponible": base, "valor": iva}],
+            "detalles": detalles,
+        }
+
+        respuesta = requests.post(f"{SRI_CORE_URL}/api/v1/factura", json=payload, timeout=TIMEOUT)
+
+        try:
+            datos = respuesta.json()
+        except Exception:
+            datos = {"success": False, "errores": [respuesta.text[:300]]}
+
+        estado_sri = datos.get("estado") or ("AUTORIZADO" if datos.get("success") else "ERROR")
+
+        cursor.execute("""
+            INSERT INTO facturas
+                (pedido_id, numero, tipo_identificacion, identificacion, nombre_factura,
+                 email, subtotal, iva, total, estado, origen, clave_acceso,
+                 numero_autorizacion, fecha_autorizacion, estado_sri, ambiente, error_sri)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (
+            pedido_id, numero,
+            comprador["tipoId"], comprador["identificacion"], comprador["razonSocial"],
+            (email or ""), base, iva, importe,
+            "EMITIDA" if datos.get("success") else "ERROR",
+            origen,
+            datos.get("claveAcceso"),
+            datos.get("numeroAutorizacion"),
+            datos.get("fechaAutorizacion"),
+            estado_sri,
+            cfg["ambiente"],
+            None if datos.get("success") else str(datos.get("errores"))[:1000],
+        ))
+        factura_id = cursor.fetchone()[0]
+        conexion.commit()
+
+        return {
+            "estado": "ok" if datos.get("success") else "error",
+            "factura_id": factura_id,
+            "pedido_id": pedido_id,
+            "numero": numero,
+            "clave_acceso": datos.get("claveAcceso"),
+            "estado_sri": estado_sri,
+            "ambiente": cfg["ambiente"],
+            "subtotal": base,
+            "iva": iva,
+            "total": importe,
+            "total_pedido": float(total_pedido),
+            "diferencia": round(importe - float(total_pedido), 2),
+            "errores": datos.get("errores"),
+        }
+
+    except ValueError as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise ValueError(f"Error al emitir la factura: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass

@@ -1202,3 +1202,48 @@ def listar_movimientos(
             if conexion: conexion.close()
         except Exception:
             pass        
+        
+# ============================================================
+# EMISIÓN AL SRI
+# ============================================================
+
+class EmitirFactura(BaseModel):
+    tipo_identificacion: str = "consumidor_final"
+    identificacion: Optional[str] = None
+    nombre_factura: Optional[str] = None
+    email: Optional[str] = None
+
+
+@router.post("/facturas/{pedido_id}/emitir")
+def emitir_factura_endpoint(
+    pedido_id: int,
+    body: EmitirFactura,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Factura un pedido contra el SRI (ambiente configurado)."""
+    from app.tools.sri_emision import emitir_factura
+
+    if usuario["rol"] != "superadmin":
+        ubic = ubicacion_permitida(usuario, None)
+        # validar que el pedido es de su sede
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        try:
+            cursor.execute("SELECT ubicacion_id FROM pedidos WHERE id = %s", (pedido_id,))
+            fila = cursor.fetchone()
+            if fila and int(fila[0]) != int(ubic):
+                raise HTTPException(status_code=403, detail="Ese pedido no pertenece a tu sede.")
+        finally:
+            cursor.close()
+            conexion.close()
+
+    try:
+        return emitir_factura(
+            pedido_id,
+            tipo_identificacion=body.tipo_identificacion,
+            identificacion=body.identificacion,
+            nombre_factura=body.nombre_factura,
+            email=body.email,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))        
