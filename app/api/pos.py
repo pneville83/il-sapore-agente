@@ -1246,4 +1246,202 @@ def emitir_factura_endpoint(
             email=body.email,
         )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))        
+        raise HTTPException(status_code=400, detail=str(e))   
+    
+# ============================================================
+# FACTURACIÓN (listado y emisión en lote)
+# ============================================================
+
+@router.get("/facturas/pendientes")
+def facturas_pendientes(
+    fecha: Optional[str] = None,
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    todas: bool = False,
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """
+    Pedidos que todavía no tienen factura.
+
+    - Sin parámetros: los de hoy.
+    - Con desde/hasta: el rango (la factura saldrá con la fecha de hoy).
+    - Con todas=true: todos los pendientes históricos.
+    """
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        condiciones = [
+            "(%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)",
+            "NOT EXISTS (SELECT 1 FROM facturas f WHERE f.pedido_id = p.id)",
+        ]
+        params = {"ubic": ubic, "fecha": fecha, "desde": desde, "hasta": hasta}
+
+        if not todas:
+            if desde or hasta:
+                condiciones.append(
+                    "(p.fecha AT TIME ZONE 'America/Guayaquil')::date "
+                    "BETWEEN COALESCE(%(desde)s::date, DATE '2000-01-01') "
+                    "AND COALESCE(%(hasta)s::date, "
+                    "(CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)"
+                )
+            else:
+                condiciones.append(
+                    "(p.fecha AT TIME ZONE 'America/Guayaquil')::date "
+                    "= COALESCE(%(fecha)s::date, "
+                    "(CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)"
+                )
+
+        where = " AND ".join(condiciones)
+
+        cursor.execute(f"""
+            SELECT p.id, p.fecha, p.total, p.metodo_pago,
+                   c.nombre AS cliente, c.whatsapp
+            FROM pedidos p
+            LEFT JOIN clientes c ON c.id = p.cliente_id
+            WHERE {where}
+            ORDER BY p.fecha ASC
+            LIMIT 300
+        """, params)
+
+        return [
+            {
+                "pedido_id": f[0],
+                "fecha": f[1].isoformat(),
+                "total": float(f[2]),
+                "metodo_pago": f[3],
+                "cliente": f[4],
+                "whatsapp": f[5],
+            }
+            for f in cursor.fetchall()
+        ]
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar pendientes de facturar: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+class FacturasLote(BaseModel):
+    pedido_ids: List[int]
+
+
+@router.post("/facturas/lote")
+def facturar_lote(body: FacturasLote, usuario: dict = Depends(usuario_actual)):
+    """
+    Factura en bloque como consumidor final.
+    Cada pedido se emite contra el SRI con la fecha de hoy.
+    """
+    from app.tools.sri_emision import emitir_factura
+
+    ubic = None if usuario["rol"] == "superadmin" else usuario["ubicacion_id"]
+
+    if not body.pedido_ids:
+        raise HTTPException(status_code=400, detail="No seleccionaste ningún pedido.")
+
+    resultados = []
+    for pedido_id in body.pedido_ids:
+        try:
+            if ubic is not None:
+                conexion = psycopg2.connect(DATABASE_URL)
+                cursor = conexion.cursor()
+                try:
+                    cursor.execute("SELECT ubicacion_id FROM pedidos WHERE id = %s", (pedido_id,))
+                    fila = cursor.fetchone()
+                    if not fila or int(fila[0]) != int(ubic):
+                        resultados.append({
+                            "pedido_id": pedido_id, "estado": "error",
+                            "error": "El pedido no pertenece a tu sede.",
+                        })
+                        continue
+                finally:
+                    cursor.close()
+                    conexion.close()
+
+            r = emitir_factura(pedido_id, tipo_identificacion="consumidor_final")
+            resultados.append({
+                "pedido_id": pedido_id,
+                "estado": r.get("estado"),
+                "numero": r.get("numero"),
+                "estado_sri": r.get("estado_sri"),
+                "total": r.get("total"),
+            })
+        except ValueError as e:
+            resultados.append({"pedido_id": pedido_id, "estado": "error", "error": str(e)})
+
+    emitidas = sum(1 for r in resultados if r.get("estado") == "ok")
+    return {
+        "estado": "ok",
+        "emitidas": emitidas,
+        "resultados": resultados,
+        "mensaje": f"{emitidas} de {len(body.pedido_ids)} facturas emitidas.",
+    }
+
+
+@router.get("/facturas")
+def listar_facturas(
+    desde: Optional[str] = None,
+    hasta: Optional[str] = None,
+    ubicacion_id: Optional[int] = None,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Facturas emitidas en un rango (por defecto, hoy)."""
+    if usuario["rol"] == "superadmin":
+        ubic = ubicacion_id
+    else:
+        ubic = ubicacion_permitida(usuario, ubicacion_id)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT f.id, f.numero, f.fecha, f.pedido_id, f.nombre_factura,
+                   f.subtotal, f.iva, f.total, f.estado, f.estado_sri, f.ambiente, f.origen
+            FROM facturas f
+            JOIN pedidos p ON p.id = f.pedido_id
+            WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
+              AND (f.fecha AT TIME ZONE 'America/Guayaquil')::date
+                  BETWEEN COALESCE(%(desde)s::date,
+                    (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)
+                  AND COALESCE(%(hasta)s::date,
+                    (CURRENT_TIMESTAMP AT TIME ZONE 'America/Guayaquil')::date)
+            ORDER BY f.id DESC
+            LIMIT 200
+        """, {"desde": desde, "hasta": hasta, "ubic": ubic})
+
+        return [
+            {
+                "id": f[0], "numero": f[1], "fecha": f[2].isoformat(),
+                "pedido_id": f[3], "nombre_factura": f[4],
+                "subtotal": float(f[5]), "iva": float(f[6]), "total": float(f[7]),
+                "estado": f[8], "estado_sri": f[9], "ambiente": f[10], "origen": f[11],
+            }
+            for f in cursor.fetchall()
+        ]
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al listar facturas: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass         
