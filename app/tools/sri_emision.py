@@ -121,14 +121,22 @@ def _detalles_y_totales(cursor, pedido_id, iva_tarifa):
     return detalles, base, iva, importe
 
 
-def _pagos(cursor, pedido_id, importe):
+def _pagos(cursor, pedido_id, importe, metodo_pedido=None):
     cursor.execute("""
         SELECT tipo, monto FROM transacciones
         WHERE pedido_id = %s ORDER BY id
     """, (pedido_id,))
     filas = cursor.fetchall()
+
+    # Respaldo: pedidos antiguos en efectivo no registraban transacción
     if not filas:
-        raise ValueError("El pedido no tiene pagos registrados.")
+        codigo = FORMA_PAGO.get((metodo_pedido or "").lower())
+        if not codigo:
+            raise ValueError(
+                "El pedido no tiene pagos registrados y su método de pago "
+                "no se puede mapear a una forma de pago del SRI."
+            )
+        return [{"formaPago": codigo, "total": round(importe, 2)}], True
 
     pagos = []
     for tipo, monto in filas:
@@ -137,12 +145,11 @@ def _pagos(cursor, pedido_id, importe):
             raise ValueError(f"Método de pago sin código SRI: {tipo}")
         pagos.append({"formaPago": codigo, "total": round(float(monto), 2)})
 
-    # La suma debe ser exactamente el importe: se ajusta el último pago
     diferencia = round(importe - sum(p["total"] for p in pagos), 2)
     if abs(diferencia) >= 0.01:
         pagos[-1]["total"] = round(pagos[-1]["total"] + diferencia, 2)
 
-    return pagos
+    return pagos, False
 
 
 def _comprador(tipo_identificacion, identificacion, nombre_factura, email):
@@ -170,15 +177,13 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
         cursor = conexion.cursor()
 
         cursor.execute("""
-            SELECT p.id, p.total, p.ubicacion_id, p.estado
+            SELECT p.id, p.total, p.ubicacion_id, p.estado, p.metodo_pago
             FROM pedidos p WHERE p.id = %s
         """, (pedido_id,))
         pedido = cursor.fetchone()
         if not pedido:
             raise ValueError(f"El pedido #{pedido_id} no existe.")
-        _, total_pedido, ubicacion_id, estado = pedido
-        if (estado or "").lower() == "cancelado":
-            raise ValueError("No se puede facturar un pedido cancelado.")
+        _, total_pedido, ubicacion_id, estado, metodo_pedido = pedido
 
         cursor.execute("SELECT id, numero FROM facturas WHERE pedido_id = %s", (pedido_id,))
         ya = cursor.fetchone()
@@ -188,7 +193,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
         cfg = _config(cursor)
         p12, password = _certificado(cursor)
         detalles, base, iva, importe = _detalles_y_totales(cursor, pedido_id, cfg["iva_tarifa"])
-        pagos = _pagos(cursor, pedido_id, importe)
+        pagos, pago_inferido = _pagos(cursor, pedido_id, importe, metodo_pedido)
         comprador = _comprador(tipo_identificacion, identificacion, nombre_factura, email)
         secuencial = _siguiente_secuencial(cursor, ubicacion_id)
         conexion.commit()
@@ -264,6 +269,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "total": importe,
             "total_pedido": float(total_pedido),
             "diferencia": round(importe - float(total_pedido), 2),
+            "pago_inferido": pago_inferido,
             "errores": datos.get("errores"),
         }
 
