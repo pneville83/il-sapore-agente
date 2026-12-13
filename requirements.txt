@@ -8,3 +8,4 @@ bcrypt==4.2.0
 slowapi==0.1.9
 pydantic==2.9.2
 openai==1.59.5
+cryptography==43.0.3
