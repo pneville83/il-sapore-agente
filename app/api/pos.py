@@ -430,7 +430,7 @@ def reporte_resumen(
         venta = float(total_vendido)
         costo = float(costo_productos)
         bruta = venta - costo
-        neta = bruta - float(gastos_negocio) - float(total_compras)
+        neta = bruta - float(gastos_negocio)
 
         return {
             "fecha": dia.isoformat(),
@@ -631,7 +631,7 @@ def reporte_periodo(
         bruta = venta - costo
         g_negocio = float(gastos.get("negocio", 0))
         g_personal = float(gastos.get("personal", 0))
-        neta = bruta - g_negocio - float(total_compras)
+        neta = bruta - g_negocio
 
         return {
             "rango": {"desde": d_desde.isoformat(), "hasta": d_hasta.isoformat(), "ubicacion_id": ubic},
@@ -904,3 +904,94 @@ def crear_liquidacion(body: LiquidacionPos, usuario: dict = Depends(usuario_actu
             if conexion: conexion.close()
         except Exception:
             pass
+        
+# ============================================================
+# COMPRAS (insumos y mercadería)
+# ============================================================
+
+class CompraPos(BaseModel):
+    proveedor: str
+    descripcion: str = ""
+    monto: float
+    tipo: str = "negocio"
+    metodo_pago: str = "efectivo"
+    ubicacion_id: Optional[int] = None
+
+
+@router.post("/compras")
+def crear_compra_pos(body: CompraPos, usuario: dict = Depends(usuario_actual)):
+    """
+    Registra una compra de insumos. Resta de la caja pero NO de la ganancia:
+    el costo se reconoce cuando ese insumo se vende.
+    """
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+
+    if not body.proveedor.strip():
+        raise HTTPException(status_code=400, detail="El proveedor es obligatorio.")
+
+    tipo = (body.tipo or "").strip().lower()
+    if tipo not in ("negocio", "personal"):
+        raise HTTPException(status_code=400, detail="El tipo debe ser 'negocio' o 'personal'.")
+    if body.monto <= 0:
+        raise HTTPException(status_code=400, detail="El monto debe ser mayor que cero.")
+
+    metodo = _METODOS_GASTO.get((body.metodo_pago or "").strip().lower())
+    if not metodo:
+        raise HTTPException(
+            status_code=400,
+            detail="La compra solo puede pagarse en efectivo o desde el banco.",
+        )
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        disponible = _saldos_caja(cursor, ubic).get(metodo, 0)
+        if float(body.monto) > disponible + 0.001:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No hay suficiente dinero en {metodo}. "
+                    f"Disponible: ${disponible:.2f}, necesitas ${float(body.monto):.2f}."
+                ),
+            )
+
+        cursor.execute("""
+            INSERT INTO compras
+                (proveedor, descripcion, monto, tipo, metodo_pago, ubicacion_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING id, fecha
+        """, (body.proveedor.strip(), body.descripcion.strip(), body.monto,
+              tipo, metodo, ubic))
+        compra_id, fecha = cursor.fetchone()
+        conexion.commit()
+
+        return {
+            "estado": "ok",
+            "compra_id": compra_id,
+            "fecha": fecha.isoformat(),
+            "proveedor": body.proveedor.strip(),
+            "monto": float(body.monto),
+            "tipo": tipo,
+            "metodo_pago": metodo,
+            "mensaje": f"Compra #{compra_id} registrada por ${float(body.monto):.2f}.",
+        }
+
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al registrar la compra: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass        
