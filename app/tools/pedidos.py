@@ -367,6 +367,18 @@ def crear_pedido(
                 it["cantidad"], it["precio_unitario"], it["nombre_variacion"],
             ))
 
+        # 7. Efectivo del bot: registrar el pago igual que hace el POS
+        if metodo_pago == "efectivo":
+            cursor.execute("""
+                INSERT INTO transacciones
+                    (pedido_id, tipo, monto, descripcion, cuenta, ubicacion_id)
+                VALUES (%s, 'efectivo', %s, %s, 'BOT', %s)
+            """, (
+                pedido_id, total,
+                f"Pago de pedido #{pedido_id} - efectivo",
+                ubicacion_id,
+            ))
+
         conexion.commit()
 
         return {
@@ -558,9 +570,9 @@ def notificar_admin_pedido(pedido_id: int, admin_whatsapp: str):
 
 def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
     """
-    Cambia el método de pago de un pedido existente (solo si estado='Recibido'
-    y no tiene transacción registrada). Luego re-orquesta para notificar
-    al admin según el nuevo método.
+    Cambia el método de pago de un pedido existente (solo si estado='Recibido').
+    - Si el pedido venía en efectivo del bot, quita su transacción automática.
+    - Si pasa a efectivo, registra la transacción automática.
     """
     if nuevo_metodo not in ("efectivo", "transferencia", "tarjeta"):
         return f"Error: metodo_pago inválido ('{nuevo_metodo}'). Debe ser efectivo, transferencia o tarjeta."
@@ -571,10 +583,9 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
 
-        # 1. Verificar pedido
         cursor.execute("""
             SELECT p.id, p.metodo_pago, p.estado, p.ubicacion_id, p.cliente_id,
-                   c.confiable
+                   c.confiable, p.total
             FROM pedidos p
             LEFT JOIN clientes c ON c.id = p.cliente_id
             WHERE p.id = %s
@@ -583,7 +594,7 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
         if not fila:
             return f"Error: pedido #{pedido_id} no existe."
 
-        pid, metodo_actual, estado, ubicacion_id, cliente_id, confiable = fila
+        pid, metodo_actual, estado, ubicacion_id, cliente_id, confiable, total_pedido = fila
 
         if estado != "Recibido":
             return f"Error: el pedido #{pedido_id} ya está en estado '{estado}'. No se puede cambiar el método de pago."
@@ -596,15 +607,43 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
                 "mensaje": f"El pedido #{pedido_id} ya estaba en '{nuevo_metodo}'.",
             }
 
-        # 2. Verificar que no tenga transacción
-        cursor.execute("SELECT COUNT(*) FROM transacciones WHERE pedido_id = %s", (pedido_id,))
-        if cursor.fetchone()[0] > 0:
-            return f"Error: el pedido #{pedido_id} ya tiene un pago registrado. No se puede cambiar el método."
+        # 2. Verificar transacciones existentes.
+        # Solo se permite si son las del pago automático en efectivo del bot.
+        cursor.execute(
+            "SELECT id, tipo, cuenta FROM transacciones WHERE pedido_id = %s",
+            (pedido_id,),
+        )
+        transacciones = cursor.fetchall()
+        if transacciones:
+            solo_efectivo_bot = (
+                metodo_actual == "efectivo"
+                and all(t[1] == "efectivo" and (t[2] or "") == "BOT" for t in transacciones)
+            )
+            if not solo_efectivo_bot:
+                return f"Error: el pedido #{pedido_id} ya tiene un pago registrado. No se puede cambiar el método."
 
-        # 3. Actualizar
-        cursor.execute("""
-            UPDATE pedidos SET metodo_pago = %s WHERE id = %s
-        """, (nuevo_metodo, pedido_id))
+        # 3. Actualizar método y su transacción de efectivo del bot
+        if transacciones and metodo_actual == "efectivo":
+            cursor.execute("""
+                DELETE FROM transacciones
+                WHERE pedido_id = %s AND tipo = 'efectivo' AND cuenta = 'BOT'
+            """, (pedido_id,))
+
+        if nuevo_metodo == "efectivo":
+            cursor.execute("""
+                INSERT INTO transacciones
+                    (pedido_id, tipo, monto, descripcion, cuenta, ubicacion_id)
+                VALUES (%s, 'efectivo', %s, %s, 'BOT', %s)
+            """, (
+                pedido_id, total_pedido,
+                f"Pago de pedido #{pedido_id} - efectivo",
+                ubicacion_id,
+            ))
+
+        cursor.execute(
+            "UPDATE pedidos SET metodo_pago = %s WHERE id = %s",
+            (nuevo_metodo, pedido_id),
+        )
         conexion.commit()
 
         print(f"DEBUG cambiar_metodo_pago: pedido #{pedido_id} {metodo_actual} -> {nuevo_metodo}")
