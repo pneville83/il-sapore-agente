@@ -406,7 +406,7 @@ def crear_pedido(
 # ORQUESTAR PEDIDO (decide a quién notificar según método de pago)
 # ============================================================
 
-def orquestar_pedido(pedido_id: int, metodo_pago: str, confiable: bool, ubicacion_id: int):
+def orquestar_pedido(pedido_id: int, metodo_pago: str, confiable: bool, ubicacion_id: int, es_cambio: bool = False):
     """
     Después de crear_pedido exitoso, decide si notificar al admin ahora o esperar.
     - Efectivo: notifica ya.
@@ -419,7 +419,7 @@ def orquestar_pedido(pedido_id: int, metodo_pago: str, confiable: bool, ubicacio
         admin = obtener_admin_pedido(ubicacion_id)
         if isinstance(admin, str) and admin.startswith("Error"):
             return {"estado": "error", "mensaje": admin}
-        resultado = notificar_admin_pedido(pedido_id, admin)
+        resultado = notificar_admin_pedido(pedido_id, admin, es_cambio=es_cambio)
         print(f"DEBUG orquestar_pedido: efectivo -> notificado a {admin}")
         return {
             "accion": "notificado_efectivo",
@@ -440,7 +440,7 @@ def orquestar_pedido(pedido_id: int, metodo_pago: str, confiable: bool, ubicacio
             admin = obtener_admin_pedido(ubicacion_id)
             if isinstance(admin, str) and admin.startswith("Error"):
                 return {"estado": "error", "mensaje": admin}
-            resultado = notificar_admin_pedido(pedido_id, admin)
+            resultado = notificar_admin_pedido(pedido_id, admin, es_cambio=es_cambio)
             print(f"DEBUG orquestar_pedido: transferencia confiable -> notificado a {admin}")
             return {
                 "accion": "notificado_transferencia_confiable",
@@ -463,7 +463,7 @@ def orquestar_pedido(pedido_id: int, metodo_pago: str, confiable: bool, ubicacio
 # NOTIFICAR ADMIN
 # ============================================================
 
-def notificar_admin_pedido(pedido_id: int, admin_whatsapp: str):
+def notificar_admin_pedido(pedido_id: int, admin_whatsapp: str, es_cambio: bool = False):
     """
     Encola en notificaciones_pendientes un mensaje para el admin con el detalle
     completo del pedido: productos, cantidades, precios, total, dirección y
@@ -524,8 +524,14 @@ def notificar_admin_pedido(pedido_id: int, admin_whatsapp: str):
         if etapa_ped:
             direccion += f" - Etapa: {etapa_ped}"
 
+        titulo = (
+            f"🔁 Pedido #{pid} actualizado (cambio de método)"
+            if es_cambio
+            else f"🔔 Nuevo pedido #{pid}"
+        )
+
         mensaje = "\n".join([
-            f"🔔 Nuevo pedido #{pid}",
+            titulo,
             f"Cliente: {cliente}",
             f"Pago: {metodo}",
             "",
@@ -654,6 +660,7 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
             metodo_pago=nuevo_metodo,
             confiable=confiable if confiable is not None else True,
             ubicacion_id=ubicacion_id,
+            es_cambio=True,
         )
         print(f"DEBUG cambiar_metodo_pago: re-orquestado -> {orq}")
 
