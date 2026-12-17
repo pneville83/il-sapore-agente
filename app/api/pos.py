@@ -161,10 +161,19 @@ _SQL_PRODUCTOS = """
             LIMIT 1
         ) AS precio,
         (
+            SELECT pu.costo
+            FROM precios_ubicacion pu
+            WHERE pu.producto_id = p.id
+              AND pu.variacion_id IS NULL
+              AND pu.ubicacion_id = %(ubic)s
+            LIMIT 1
+        ) AS costo,
+        (
             SELECT json_agg(json_build_object(
                        'id', v.id,
                        'nombre_variacion', v.nombre_variacion,
-                       'precio', pv.precio
+                       'precio', pv.precio,
+                       'costo', pv.costo
                    ) ORDER BY v.id)
             FROM variaciones_producto v
             JOIN precios_ubicacion pv
@@ -214,13 +223,14 @@ def _listar_productos(ubicacion_id: int, solo_disponibles: bool):
             pass
 
     resultado = []
-    for pid, nombre, categoria, disponible, precio, variaciones in filas:
+    for pid, nombre, categoria, disponible, precio, costo, variaciones in filas:
         variaciones_limpias = []
         for v in (variaciones or []):
             variaciones_limpias.append({
                 "id": v["id"],
                 "nombre_variacion": v["nombre_variacion"],
                 "precio": float(v["precio"]) if v["precio"] is not None else None,
+                "costo": float(v["costo"]) if v.get("costo") is not None else None,
             })
         resultado.append({
             "id": pid,
@@ -228,6 +238,7 @@ def _listar_productos(ubicacion_id: int, solo_disponibles: bool):
             "categoria": categoria,
             "disponible": disponible,
             "precio": float(precio) if precio is not None else None,
+            "costo": float(costo) if costo is not None else None,
             "variaciones": variaciones_limpias,
         })
     return resultado
@@ -1444,4 +1455,242 @@ def listar_facturas(
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception:
-            pass         
+            pass 
+        
+# ============================================================
+# PRODUCTOS (crear / actualizar con precio y costo por sede)
+# ============================================================
+
+class ProductoVariacionIn(BaseModel):
+    id: Optional[int] = None
+    nombre_variacion: str
+    precio: Optional[float] = None
+    costo: Optional[float] = None
+
+
+class ProductoIn(BaseModel):
+    nombre: str
+    categoria: str = "General"
+    disponible: bool = True
+    descripcion: Optional[str] = None
+    precio: Optional[float] = None
+    costo: Optional[float] = None
+    variaciones: List[ProductoVariacionIn] = []
+    ubicacion_id: Optional[int] = None
+
+
+def _num_no_negativo(valor, campo):
+    if valor is None:
+        return None
+    valor = round(float(valor), 2)
+    if valor < 0:
+        raise HTTPException(status_code=400, detail=f"El {campo} no puede ser negativo.")
+    return valor
+
+
+def _preparar_producto(body: ProductoIn):
+    nombre = (body.nombre or "").strip()
+    if not nombre:
+        raise HTTPException(status_code=400, detail="El nombre es obligatorio.")
+
+    categoria = (body.categoria or "General").strip() or "General"
+    precio = _num_no_negativo(body.precio, "precio")
+    costo = 0.0 if body.costo is None else _num_no_negativo(body.costo, "costo")
+
+    variaciones = []
+    for v in body.variaciones:
+        nombre_v = (v.nombre_variacion or "").strip()
+        if not nombre_v:
+            continue
+        precio_v = _num_no_negativo(v.precio, "precio de la variación")
+        if precio_v is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La variación '{nombre_v}' necesita un precio.",
+            )
+        costo_v = 0.0 if v.costo is None else _num_no_negativo(v.costo, "costo de la variación")
+        variaciones.append({
+            "id": v.id,
+            "nombre": nombre_v,
+            "precio": precio_v,
+            "costo": costo_v,
+        })
+
+    if precio is None and not variaciones:
+        raise HTTPException(
+            status_code=400,
+            detail="Indica un precio base o al menos una variación.",
+        )
+
+    return nombre, categoria, precio, costo, variaciones
+
+
+def _upsert_precio_ubicacion(cursor, producto_id, variacion_id, ubicacion_id, precio, costo):
+    if variacion_id is None:
+        cursor.execute("""
+            SELECT id FROM precios_ubicacion
+            WHERE producto_id = %s AND variacion_id IS NULL AND ubicacion_id = %s
+            ORDER BY id LIMIT 1
+        """, (producto_id, ubicacion_id))
+    else:
+        cursor.execute("""
+            SELECT id FROM precios_ubicacion
+            WHERE variacion_id = %s AND ubicacion_id = %s
+            ORDER BY id LIMIT 1
+        """, (variacion_id, ubicacion_id))
+
+    fila = cursor.fetchone()
+    if fila:
+        cursor.execute(
+            "UPDATE precios_ubicacion SET precio = %s, costo = %s WHERE id = %s",
+            (precio, costo, fila[0]),
+        )
+    else:
+        cursor.execute("""
+            INSERT INTO precios_ubicacion
+                (producto_id, variacion_id, ubicacion_id, precio, costo, disponible)
+            VALUES (%s, %s, %s, %s, %s, TRUE)
+        """, (producto_id, variacion_id, ubicacion_id, precio, costo))
+
+
+@router.post("/productos")
+def crear_producto(body: ProductoIn, usuario: dict = Depends(usuario_actual)):
+    if usuario["rol"] not in ("admin", "superadmin"):
+        raise HTTPException(status_code=403, detail="No tienes permiso para gestionar productos.")
+
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+    nombre, categoria, precio, costo, variaciones = _preparar_producto(body)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        cursor.execute("""
+            INSERT INTO productos (nombre, categoria, disponible, descripcion)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+        """, (nombre, categoria, bool(body.disponible), body.descripcion))
+        producto_id = cursor.fetchone()[0]
+
+        if precio is not None:
+            _upsert_precio_ubicacion(cursor, producto_id, None, ubic, precio, costo)
+
+        for v in variaciones:
+            cursor.execute("""
+                INSERT INTO variaciones_producto (producto_id, nombre_variacion)
+                VALUES (%s, %s)
+                RETURNING id
+            """, (producto_id, v["nombre"]))
+            variacion_id = cursor.fetchone()[0]
+            _upsert_precio_ubicacion(cursor, producto_id, variacion_id, ubic, v["precio"], v["costo"])
+
+        conexion.commit()
+        return {"estado": "ok", "producto_id": producto_id, "mensaje": "Producto creado."}
+
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al crear el producto: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+@router.put("/productos/{producto_id}")
+def actualizar_producto(producto_id: int, body: ProductoIn, usuario: dict = Depends(usuario_actual)):
+    if usuario["rol"] not in ("admin", "superadmin"):
+        raise HTTPException(status_code=403, detail="No tienes permiso para gestionar productos.")
+
+    ubic = ubicacion_permitida(usuario, body.ubicacion_id)
+    nombre, categoria, precio, costo, variaciones = _preparar_producto(body)
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+
+        cursor.execute("SELECT id FROM productos WHERE id = %s", (producto_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Producto no encontrado.")
+
+        cursor.execute("""
+            UPDATE productos
+            SET nombre = %s, categoria = %s, disponible = %s, descripcion = %s
+            WHERE id = %s
+        """, (nombre, categoria, bool(body.disponible), body.descripcion, producto_id))
+
+        if precio is not None:
+            _upsert_precio_ubicacion(cursor, producto_id, None, ubic, precio, costo)
+        else:
+            cursor.execute("""
+                DELETE FROM precios_ubicacion
+                WHERE producto_id = %s AND variacion_id IS NULL AND ubicacion_id = %s
+            """, (producto_id, ubic))
+
+        cursor.execute(
+            "SELECT id FROM variaciones_producto WHERE producto_id = %s",
+            (producto_id,),
+        )
+        existentes = {f[0] for f in cursor.fetchall()}
+        enviados = set()
+
+        for v in variaciones:
+            if v["id"] is not None:
+                if v["id"] not in existentes:
+                    raise HTTPException(status_code=400, detail="La variación no pertenece a este producto.")
+                cursor.execute(
+                    "UPDATE variaciones_producto SET nombre_variacion = %s WHERE id = %s",
+                    (v["nombre"], v["id"]),
+                )
+                variacion_id = v["id"]
+            else:
+                cursor.execute("""
+                    INSERT INTO variaciones_producto (producto_id, nombre_variacion)
+                    VALUES (%s, %s)
+                    RETURNING id
+                """, (producto_id, v["nombre"]))
+                variacion_id = cursor.fetchone()[0]
+
+            _upsert_precio_ubicacion(cursor, producto_id, variacion_id, ubic, v["precio"], v["costo"])
+            enviados.add(variacion_id)
+
+        # Variaciones quitadas del formulario: se borran solo los precios de esta sede
+        for viejo_id in existentes - enviados:
+            cursor.execute("""
+                DELETE FROM precios_ubicacion
+                WHERE variacion_id = %s AND ubicacion_id = %s
+            """, (viejo_id, ubic))
+
+        conexion.commit()
+        return {"estado": "ok", "producto_id": producto_id, "mensaje": "Producto actualizado."}
+
+    except HTTPException:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise HTTPException(status_code=500, detail=f"Error al actualizar el producto: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+        
+                        
