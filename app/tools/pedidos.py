@@ -657,13 +657,39 @@ def cambiar_metodo_pago_pedido(pedido_id: int, nuevo_metodo: str):
         )
         print(f"DEBUG cambiar_metodo_pago: re-orquestado -> {orq}")
 
+        # 5. Si pasa a tarjeta, generar el link de Payphone
+        link_pago = None
+        error_link = None
+        if nuevo_metodo == "tarjeta":
+            from app.tools.pagos import generar_link_pago_con_pending
+            resultado_link = generar_link_pago_con_pending(pedido_id, ubicacion_id)
+            if isinstance(resultado_link, dict) and resultado_link.get("estado") == "ok":
+                link_pago = resultado_link.get("link")
+            else:
+                error_link = (
+                    resultado_link.get("mensaje")
+                    if isinstance(resultado_link, dict)
+                    else str(resultado_link)
+                )
+
+        mensaje = (
+            f"Pedido #{pedido_id} actualizado a '{nuevo_metodo}'. "
+            f"{orq.get('mensaje', '')}"
+        )
+        if link_pago:
+            mensaje += f" Link de pago: {link_pago}"
+        elif error_link:
+            mensaje += f" No se pudo generar el link de pago: {error_link}"
+
         return {
             "estado": "ok",
             "pedido_id": pedido_id,
             "metodo_anterior": metodo_actual,
             "metodo_pago": nuevo_metodo,
+            "link_pago": link_pago,
+            "error_link": error_link,
             "orquestacion": orq,
-            "mensaje": f"Pedido #{pedido_id} actualizado a '{nuevo_metodo}'. {orq.get('mensaje', '')}",
+            "mensaje": mensaje,
         }
 
     except Exception as e:

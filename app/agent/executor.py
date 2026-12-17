@@ -273,6 +273,8 @@ CAMBIO DE MÉTODO DE PAGO:
 - Si el cliente ya creó el pedido y quiere cambiar el método de pago (ej. "mejor pago en efectivo", "cambio a transferencia"), usa cambiar_metodo_pago_pedido con el pedido_id y el nuevo método.
 - SOLO confirma el cambio cuando la herramienta devuelva estado="ok".
 - Si devuelve error (ej. el pedido ya tiene pago registrado), discúlpate y explica que no se puede cambiar.
+- Si cambiar_metodo_pago_pedido devuelve link_pago, envíale ese link al cliente.
+- Si devuelve error_link, explica que el cambio quedó guardado pero que no se pudo generar el enlace; no prometas un link que no existe.
 
 REGLA CRÍTICA: NUNCA digas "tu pedido queda así", "se prepara", "se elabora" o "se envía al admin" si NO llamaste una herramienta que lo confirme. Si no llamaste crear_pedido o cambiar_metodo_pago_pedido, no prometas nada. Di "déjame confirmarlo" y llama la herramienta.
 
