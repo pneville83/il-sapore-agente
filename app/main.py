@@ -9,6 +9,7 @@ from app.core.config import validar_config
 from app.api.routes import router
 from app.api import pos 
 from app.api import facturacion  
+import asyncio
 
 validar_config()
 
@@ -47,3 +48,28 @@ async def add_security_headers(request, call_next):
 app.include_router(router)
 app.include_router(pos.router, prefix="/api") 
 app.include_router(facturacion.router, prefix="/api")
+
+# ============================================================
+# SCHEDULER INTERNO: conciliar pagos de Payphone
+# ============================================================
+
+async def _loop_payphone():
+    await asyncio.sleep(20)
+    while True:
+        try:
+            from app.tools.payphone_procesador import procesar_pendientes_payphone
+            resultado = await asyncio.to_thread(procesar_pendientes_payphone)
+            if (
+                resultado.get("conciliadas")
+                or resultado.get("rechazadas")
+                or resultado.get("procesadas")
+            ):
+                print("Payphone scheduler:", resultado, flush=True)
+        except Exception as e:
+            print(f"Payphone scheduler error: {type(e).__name__}: {e}", flush=True)
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def iniciar_scheduler_payphone():
+    asyncio.create_task(_loop_payphone())

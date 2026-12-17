@@ -391,7 +391,8 @@ def _procesar_confirmadas(cursor, conexion):
 def procesar_pendientes_payphone():
     """
     Punto de entrada. Hace FASE 1 (conciliar) y FASE 2 (procesar).
-    Devuelve {conciliadas, rechazadas, procesadas, errores, detalle}.
+    Usa un advisory lock de PostgreSQL para que el scheduler interno y un
+    cron externo no procesen al mismo tiempo.
     """
     conexion = None
     cursor = None
@@ -401,10 +402,22 @@ def procesar_pendientes_payphone():
     errores_conc = 0
     errores_proc = 0
     detalle = []
+    bloqueo_adquirido = False
 
     try:
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
+
+        cursor.execute("SELECT pg_try_advisory_lock(724310198)")
+        bloqueo_adquirido = bool(cursor.fetchone()[0])
+        if not bloqueo_adquirido:
+            return {
+                "conciliadas": 0,
+                "rechazadas": 0,
+                "procesadas": 0,
+                "errores": 0,
+                "detalle": [{"info": "El procesador ya está corriendo en otra instancia."}],
+            }
 
         conciliadas, rechazadas, errores_conc = _conciliar_pendientes(cursor, conexion)
         procesadas, errores_proc, detalle = _procesar_confirmadas(cursor, conexion)
@@ -430,6 +443,13 @@ def procesar_pendientes_payphone():
         }
     finally:
         try:
+            if cursor and bloqueo_adquirido:
+                try:
+                    cursor.execute("SELECT pg_advisory_unlock(724310198)")
+                    conexion.commit()
+                except Exception:
+                    try: conexion.rollback()
+                    except Exception: pass
             if cursor: cursor.close()
             if conexion: conexion.close()
         except Exception: pass
