@@ -181,9 +181,9 @@ UBICACIONES:
 
 TRANSFERENCIAS:
 - Cuando el superadmin responda (ej: "sí", "dale", "autorizado", "rechazado"), usa autorizar_transferencia.
-  * Si responde afirmativo sin especificar cuál: llama autorizar_transferencia(temp_id=None, autorizado=True) para la última pendiente.
+  * Si responde afirmativo sin especificar cuál: llama autorizar_transferencia(autorizado=True) sin temp_id para la última pendiente.
   * Si hay varias pendientes y el superadmin no especifica: pregúntale cuál (dile los temp_id disponibles).
-  * Si rechaza: autorizar_transferencia(temp_id=None, autorizado=False).
+  * Si rechaza: autorizar_transferencia(autorizado=False) sin temp_id.
   * La herramienta te devolverá admin_notificado y cliente_notificado. Si admin_notificado es True, dile al superadmin "Listo, autorizado y el admin ya fue notificado del pedido". Si es False, di "Listo, autorizado." y no afirmes que el admin fue notificado.
 
 NUNCA uses DROP, TRUNCATE o ALTER TABLE.

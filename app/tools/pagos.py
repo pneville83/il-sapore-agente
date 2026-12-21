@@ -290,7 +290,7 @@ def crear_transferencia_pendiente(pedido_id, cliente_whatsapp, cliente_nombre, m
         return f"Error al crear transferencia pendiente: {str(e)}"
 
 
-def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
+def autorizar_transferencia(temp_id=None, autorizado=False, autorizacion=None):
     """
     Autoriza o rechaza una transferencia pendiente.
     - Si temp_id es None o "ultima", busca la más reciente con status='ESPERANDO_AUTORIZACION'.
@@ -306,8 +306,13 @@ def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
         conexion = psycopg2.connect(DATABASE_URL)
         cursor = conexion.cursor()
 
-        # 1. Resolver temp_id si viene None o "ultima"
-        if not temp_id or str(temp_id).lower() == "ultima":
+        # 1. Resolver temp_id si viene vacío o "ultima"/"última"
+        temp_id_txt = ("" if temp_id is None else str(temp_id)).strip().lower()
+        temp_id_txt = (
+            temp_id_txt.replace("ú", "u").replace("á", "a")
+            .replace("é", "e").replace("í", "i").replace("ó", "o")
+        )
+        if not temp_id_txt or temp_id_txt in ("ultima", "la ultima", "last", "null", "none"):
             cursor.execute("""
                 SELECT id FROM pending_transfers
                 WHERE status = 'ESPERANDO_AUTORIZACION'

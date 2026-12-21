@@ -224,11 +224,11 @@ herramientas = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "temp_id": {"type": "string", "description": "ID de la transferencia pendiente"},
+                    "temp_id": {"type": "string", "description": "ID de la transferencia pendiente (opcional; si no se envía se usa la última pendiente)"},
                     "autorizado": {"type": "boolean", "description": "True para autorizar, False para rechazar"},
                     "autorizacion": {"type": "string", "description": "Código de autorización (opcional)"}
                 },
-                "required": ["temp_id", "autorizado"]
+                "required": ["autorizado"]
             }
         }
     },
