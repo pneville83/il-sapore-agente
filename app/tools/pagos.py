@@ -4,18 +4,19 @@ import psycopg2
 import psycopg2.extras
 import uuid
 from app.core.config import DATABASE_URL, PAYPHONE_API_KEY, PAYPHONE_STORE_ID, PAYPHONE_GENERATE_LINK_URL
+import re
 
 def generar_link_pago(monto, client_transaction_id, referencia):
     """
     Genera un link de pago con Payphone.
-    
+
     monto: cantidad en dólares (ej: 25.50)
     client_transaction_id: ID único (máx 15 caracteres)
     referencia: descripción del pedido
     """
     try:
         monto_centavos = int(round(monto * 100))
-        
+
         payload = {
             "amount": monto_centavos,
             "amountWithoutTax": monto_centavos,
@@ -28,22 +29,56 @@ def generar_link_pago(monto, client_transaction_id, referencia):
             "clientTransactionId": client_transaction_id,
             "storeId": PAYPHONE_STORE_ID
         }
-        
+
         headers = {
             "Authorization": f"Bearer {PAYPHONE_API_KEY}",
             "Content-Type": "application/json"
         }
-        
+
         response = requests.post(PAYPHONE_GENERATE_LINK_URL, json=payload, headers=headers)
-        
-        if response.status_code == 200:
-            link = response.text.strip()
-            if link.startswith("https://"):
-                return {"link": link, "mensaje": "Link generado correctamente"}
-            else:
-                return f"Error: respuesta inesperada de Payphone: {link}"
-        else:
-            return f"Error: {response.status_code} - {response.text}"
+
+        if response.status_code != 200:
+            return f"Error: {response.status_code} - {response.text[:300]}"
+
+        # Payphone puede responder texto plano o un JSON string con el link
+        link = None
+        try:
+            data = response.json()
+            if isinstance(data, str):
+                link = data.strip()
+            elif isinstance(data, dict):
+                for clave in ("link", "url", "paymentLink", "payUrl"):
+                    if isinstance(data.get(clave), str):
+                        link = data[clave].strip()
+                        break
+            elif isinstance(data, list):
+                for item in data:
+                    if isinstance(item, str) and item.startswith("https://"):
+                        link = item.strip()
+                        break
+                    if isinstance(item, dict):
+                        for clave in ("link", "url", "paymentLink", "payUrl"):
+                            if isinstance(item.get(clave), str):
+                                link = item[clave].strip()
+                                break
+                        if link:
+                            break
+        except Exception:
+            link = None
+
+        if not link:
+            link = response.text.strip().strip('"').strip("'")
+
+        if link and not link.startswith("https://"):
+            m = re.search(r"https://[^\s\"'<>]+", link)
+            if m:
+                link = m.group(0)
+
+        if link and link.startswith("https://"):
+            return {"link": link, "mensaje": "Link generado correctamente"}
+
+        return f"Error: respuesta inesperada de Payphone: {response.text[:300]}"
+
     except Exception as e:
         return f"Error al generar link de pago: {str(e)}"
 
