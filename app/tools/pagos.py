@@ -294,8 +294,8 @@ def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
     """
     Autoriza o rechaza una transferencia pendiente.
     - Si temp_id es None o "ultima", busca la más reciente con status='ESPERANDO_AUTORIZACION'.
-    - Si autoriza: registra pago, actualiza status a CONFIRMED, y notifica al admin
-      si el cliente era confiable=False (porque no se notificó al crear el pedido).
+    - Si autoriza: registra pago, actualiza status a CONFIRMED y notifica al admin (siempre)
+      y al cliente.
     - Si rechaza: actualiza status a REJECTED. No notifica.
     """
     from app.tools.pedidos import obtener_admin_pedido, notificar_admin_pedido
@@ -360,26 +360,76 @@ def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
             """, (temp_id,))
             conexion.commit()
 
-            # 5. Notificar al admin SI el cliente era no confiable
+            # 5. Notificaciones
             admin_notificado = False
             admin_whatsapp = None
+            cliente_notificado = False
+
             try:
                 cursor.execute("""
-                    SELECT c.confiable FROM pedidos p
+                    SELECT c.nombre, c.whatsapp, c.confiable
+                    FROM pedidos p
                     JOIN clientes c ON c.id = p.cliente_id
                     WHERE p.id = %s
                 """, (pedido_id,))
-                fila_conf = cursor.fetchone()
-                confiable = fila_conf[0] if fila_conf else True
+                fila_cli = cursor.fetchone()
+                if fila_cli:
+                    nombre_cliente, whatsapp_cliente, confiable = fila_cli
+                else:
+                    nombre_cliente, whatsapp_cliente, confiable = (
+                        cliente_nombre, cliente_whatsapp, True
+                    )
 
-                if not confiable:
-                    admin_whatsapp = obtener_admin_pedido(ubicacion_id)
-                    if admin_whatsapp and not (isinstance(admin_whatsapp, str) and admin_whatsapp.startswith("Error")):
-                        notificar_admin_pedido(pedido_id, admin_whatsapp)
-                        admin_notificado = True
-                        print(f"DEBUG autorizar: cliente no confiable -> admin {admin_whatsapp} notificado del pedido #{pedido_id}")
+                nombre_cliente = nombre_cliente or "Cliente"
+                whatsapp_cliente = whatsapp_cliente or cliente_whatsapp
+
+                admin_whatsapp = obtener_admin_pedido(ubicacion_id)
+                if isinstance(admin_whatsapp, str) and admin_whatsapp.startswith("Error"):
+                    admin_whatsapp = None
+
+                # 5a. Si el cliente no era confiable, el admin no había visto el detalle
+                if not confiable and admin_whatsapp:
+                    notificar_admin_pedido(pedido_id, admin_whatsapp)
+                    print(
+                        f"DEBUG autorizar: cliente no confiable -> admin "
+                        f"{admin_whatsapp} notificado del pedido #{pedido_id}"
+                    )
+
+                # 5b. Aviso de pago confirmado al admin (siempre)
+                if admin_whatsapp:
+                    cursor.execute("""
+                        INSERT INTO notificaciones_pendientes
+                            (destinatario_whatsapp, mensaje, enviado)
+                        VALUES (%s, %s, FALSE)
+                    """, (
+                        admin_whatsapp,
+                        "\n".join([
+                            f"✅ Transferencia autorizada - Pedido #{pedido_id}",
+                            f"Cliente: {nombre_cliente}",
+                            f"Monto: ${float(monto):.2f}",
+                            f"Referencia: {temp_id}",
+                            "El pago está registrado. Puedes preparar y despachar el pedido.",
+                        ]),
+                    ))
+                    admin_notificado = True
+                    conexion.commit()
+
+                # 5c. Aviso al cliente
+                if whatsapp_cliente:
+                    cursor.execute("""
+                        INSERT INTO notificaciones_pendientes
+                            (destinatario_whatsapp, mensaje, enviado)
+                        VALUES (%s, %s, FALSE)
+                    """, (
+                        whatsapp_cliente,
+                        f"✅ Tu pago por transferencia fue confirmado. "
+                        f"Tu pedido #{pedido_id} está en preparación. ¡Gracias!",
+                    ))
+                    cliente_notificado = True
+                    conexion.commit()
+
             except Exception as e:
-                print(f"DEBUG autorizar: error al notificar admin: {e}")
+                print(f"DEBUG autorizar: error al notificar: {e}")
 
             return {
                 "estado": "CONFIRMED",
@@ -388,9 +438,11 @@ def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
                 "pago": resultado_pago,
                 "admin_notificado": admin_notificado,
                 "admin_whatsapp": admin_whatsapp,
+                "cliente_notificado": cliente_notificado,
                 "mensaje": (
                     f"Transferencia {temp_id} autorizada. Pago registrado."
                     + (f" Admin notificado del pedido #{pedido_id}." if admin_notificado else "")
+                    + (" Cliente notificado." if cliente_notificado else "")
                 ),
             }
         else:
