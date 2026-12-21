@@ -319,6 +319,9 @@ def autorizar_transferencia(temp_id, autorizado, autorizacion=None):
                 return "Error: No hay transferencias pendientes de autorización."
             temp_id = fila_ultima[0]
 
+        # Normalizar: la base guarda los IDs en mayúsculas
+        temp_id = str(temp_id).strip().upper()
+
         # 2. Buscar la transferencia
         cursor.execute("""
             SELECT order_details_snapshot, customer_whatsapp, customer_name
