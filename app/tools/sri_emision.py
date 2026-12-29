@@ -14,7 +14,7 @@ Cada serie tiene su propio secuencial.
 import base64
 import os
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 import psycopg2
 import psycopg2.extras
@@ -107,7 +107,19 @@ def _siguiente_secuencial(cursor, ubicacion_id, pto_emi, tipo_doc="01"):
 
 
 def _detalles_y_totales(cursor, pedido_id, iva_tarifa):
-    """Devuelve (detalles, base, iva, importe) con precios SIN IVA."""
+    """Devuelve (detalles, base, iva, importe) con precios SIN IVA.
+
+    El total del pedido se toma como referencia: el IVA y los centavos por
+    redondeo se ajustan para que el importe de la factura coincida exactamente
+    con lo cobrado. Si el redondeo de una línea deja una diferencia, se corrige
+    el precio unitario de una línea de cantidad 1; si no existe, se separa una
+    unidad de una línea con cantidad mayor.
+    """
+    cursor.execute("SELECT total FROM pedidos WHERE id = %s", (pedido_id,))
+    fila_pedido = cursor.fetchone()
+    if not fila_pedido:
+        raise ValueError("El pedido no existe.")
+
     cursor.execute("""
         SELECT d.producto_id, pr.nombre, d.nombre_variacion, d.cantidad, d.precio_unitario
         FROM detalles_pedido d
@@ -119,29 +131,78 @@ def _detalles_y_totales(cursor, pedido_id, iva_tarifa):
     if not filas:
         raise ValueError("El pedido no tiene productos.")
 
-    factor = 1 + iva_tarifa / 100
+    cent = Decimal("0.01")
+
+    def redondear(valor):
+        return valor.quantize(cent, rounding=ROUND_HALF_UP)
+
+    tarifa = Decimal(str(iva_tarifa))
+    factor = Decimal("1") + tarifa / Decimal("100")
+    total_pedido = redondear(Decimal(str(fila_pedido[0])))
     detalles = []
-    base = 0.0
 
     for producto_id, nombre, variacion, cantidad, precio in filas:
-        unit_sin = round(float(precio) / factor, 2)
-        total_linea = round(unit_sin * int(cantidad), 2)
+        cantidad = int(cantidad)
+        unit_sin = redondear(Decimal(str(precio)) / factor)
+        total_linea = redondear(unit_sin * cantidad)
         detalles.append({
             "codigo": str(producto_id),
             "descripcion": (nombre or "Producto") + (f" {variacion}" if variacion else ""),
-            "cantidad": int(cantidad),
+            "cantidad": cantidad,
             "precioUnitario": unit_sin,
             "total": total_linea,
             "ivaCodigo": "4",
             "ivaTarifa": iva_tarifa,
-            "ivaValor": round(total_linea * iva_tarifa / 100, 2),
+            "ivaValor": Decimal("0.00"),
         })
-        base += total_linea
 
-    base = round(base, 2)
-    iva = round(base * iva_tarifa / 100, 2)
-    importe = round(base + iva, 2)
-    return detalles, base, iva, importe
+    base = redondear(sum((d["total"] for d in detalles), Decimal("0")))
+    base_objetivo = redondear(total_pedido / factor)
+    diferencia = redondear(base_objetivo - base)
+
+    if diferencia != 0:
+        # 1) Ajustar una línea de cantidad 1 (caso normal)
+        candidato = next((d for d in detalles if d["cantidad"] == 1), None)
+        if candidato is not None and redondear(candidato["precioUnitario"] + diferencia) > 0:
+            candidato["precioUnitario"] = redondear(candidato["precioUnitario"] + diferencia)
+            candidato["total"] = candidato["precioUnitario"]
+        else:
+            # 2) Si no hay línea de cantidad 1, separar una unidad de una línea
+            indice = next((i for i, d in enumerate(detalles) if d["cantidad"] > 1), None)
+            if indice is None:
+                raise ValueError(
+                    "No se pudo cuadrar el redondeo del IVA: el pedido no tiene "
+                    "una línea con cantidad 1 para ajustar."
+                )
+            original = detalles[indice]
+            unit_ajustada = redondear(original["precioUnitario"] + diferencia)
+            if unit_ajustada <= 0:
+                raise ValueError("No se pudo cuadrar el redondeo del IVA del pedido.")
+            separada = {
+                **original,
+                "cantidad": 1,
+                "precioUnitario": unit_ajustada,
+                "total": unit_ajustada,
+            }
+            original["cantidad"] -= 1
+            original["total"] = redondear(original["precioUnitario"] * original["cantidad"])
+            detalles.insert(indice + 1, separada)
+
+        base = redondear(sum((d["total"] for d in detalles), Decimal("0")))
+
+    if base != base_objetivo:
+        raise ValueError(
+            "No se pudo cuadrar el total sin IVA de la factura con el total del pedido."
+        )
+
+    iva = redondear(total_pedido - base)
+    for d in detalles:
+        d["ivaValor"] = redondear(d["total"] * tarifa / Decimal("100"))
+        d["precioUnitario"] = float(d["precioUnitario"])
+        d["total"] = float(d["total"])
+        d["ivaValor"] = float(d["ivaValor"])
+
+    return detalles, float(base), float(iva), float(total_pedido)
 
 
 def _pagos(cursor, pedido_id, importe, metodo_pedido=None):
