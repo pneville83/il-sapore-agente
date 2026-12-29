@@ -16,7 +16,7 @@ Reglas de dinero:
 from typing import List, Optional
 
 import psycopg2
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from app.core.config import DATABASE_URL
@@ -1457,6 +1457,57 @@ def listar_facturas(
         except Exception:
             pass 
         
+@router.get("/facturas/{factura_id}/ride")
+def descargar_ride_factura(
+    factura_id: int,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Genera y devuelve el RIDE PDF de una factura autorizada."""
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT f.numero, f.xml_firmado, f.fecha_autorizacion, f.estado_sri,
+                   f.numero_autorizacion, p.ubicacion_id
+            FROM facturas f
+            JOIN pedidos p ON p.id = f.pedido_id
+            WHERE f.id = %s
+        """, (factura_id,))
+        fila = cursor.fetchone()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Factura no encontrada.")
+
+        numero, xml_firmado, fecha_autorizacion, estado_sri, numero_autorizacion, ubicacion_factura = fila
+
+        if usuario["rol"] != "superadmin":
+            if usuario["ubicacion_id"] is None or int(usuario["ubicacion_id"]) != int(ubicacion_factura):
+                raise HTTPException(status_code=403, detail="No tienes acceso a esta factura.")
+
+        if not xml_firmado:
+            raise HTTPException(status_code=404, detail="La factura no tiene XML autorizado.")
+        if not numero_autorizacion:
+            raise HTTPException(status_code=404, detail="La factura no tiene número de autorización.")
+
+        from app.tools.ride import generar_ride_pdf
+
+        pdf = generar_ride_pdf(xml_firmado, fecha_autorizacion, estado_sri, numero_autorizacion)
+        headers = {"Content-Disposition": f'inline; filename="RIDE-{numero}.pdf"'}
+        return Response(content=pdf, media_type="application/pdf", headers=headers)
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al generar el RIDE: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
 # ============================================================
 # PRODUCTOS (crear / actualizar con precio y costo por sede)
 # ============================================================
