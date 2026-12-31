@@ -13,6 +13,7 @@ Reglas de dinero:
   - Los gastos solo se pagan en efectivo o desde el banco.
   - Tarjeta y Pedidos Ya son canales: su dinero se usa al liquidar.
 """
+import ast
 from typing import List, Optional
 
 import psycopg2
@@ -25,6 +26,24 @@ from app.tools.gastos import registrar_gasto
 from app.tools.pedidos import crear_pedido_pos
 
 router = APIRouter()
+
+
+def _limpiar_error_sri(valor):
+    """Convierte errores antiguos guardados como lista en texto legible."""
+    if valor is None:
+        return None
+    texto = str(valor).strip()
+    if not texto or texto.lower() in ("none", "null"):
+        return None
+    if texto.startswith("[") and texto.endswith("]"):
+        try:
+            datos = ast.literal_eval(texto)
+        except Exception:
+            return texto
+        if isinstance(datos, (list, tuple)):
+            partes = [str(x).strip() for x in datos if str(x).strip()]
+            return " | ".join(partes) if partes else None
+    return texto
 
 
 # ============================================================
@@ -1506,7 +1525,7 @@ def listar_facturas(
                 "pedido_id": f[3], "nombre_factura": f[4],
                 "subtotal": float(f[5]), "iva": float(f[6]), "total": float(f[7]),
                 "estado": f[8], "estado_sri": f[9], "ambiente": f[10], "origen": f[11],
-                "error_sri": f[12],
+                "error_sri": _limpiar_error_sri(f[12]),
             }
             for f in cursor.fetchall()
         ]

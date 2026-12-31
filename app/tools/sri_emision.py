@@ -209,6 +209,17 @@ def _extraer_errores_core(datos, respuesta):
     return errores
 
 
+def _texto_errores(errores):
+    if errores is None:
+        return ""
+    if isinstance(errores, str):
+        return errores.strip()
+    if isinstance(errores, (list, tuple)):
+        partes = [str(e).strip() for e in errores if str(e).strip()]
+        return " | ".join(partes)
+    return str(errores).strip()
+
+
 def _enviar_al_core(payload):
     try:
         respuesta = requests.post(
@@ -503,7 +514,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             datos.get("fechaAutorizacion"),
             estado_sri,
             cfg["ambiente"],
-            None if datos.get("success") else str(errores)[:1000],
+            None if datos.get("success") else (_texto_errores(errores)[:1000] or None),
             datos.get("xmlFirmado"),
         ))
         factura_id = cursor.fetchone()[0]
@@ -722,7 +733,7 @@ def reintentar_factura(factura_id):
                     clave_acceso=COALESCE(clave_acceso, %s),
                     error_sri=%s
                 WHERE id=%s
-            """, (estado_sri, clave_final, str(errores)[:1000], factura_id))
+            """, (estado_sri, clave_final, (_texto_errores(errores)[:1000] or None), factura_id))
         conexion.commit()
 
         return {
