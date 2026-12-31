@@ -1249,7 +1249,7 @@ def emitir_factura_endpoint(
             conexion.close()
 
     try:
-        return emitir_factura(
+        resultado = emitir_factura(
             pedido_id,
             tipo_identificacion=body.tipo_identificacion,
             identificacion=body.identificacion,
@@ -1257,7 +1257,65 @@ def emitir_factura_endpoint(
             email=body.email,
         )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))   
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if resultado.get("estado") != "ok":
+        detalle = "; ".join(str(e) for e in (resultado.get("errores") or []))
+        detalle = detalle or "No se pudo emitir la factura."
+        raise HTTPException(
+            status_code=502,
+            detail=f"Factura {resultado.get('numero')} no autorizada: {detalle}",
+        )
+    return resultado
+
+
+@router.post("/facturas/{factura_id}/reintentar")
+def reintentar_factura_endpoint(
+    factura_id: int,
+    usuario: dict = Depends(usuario_actual),
+):
+    """Reintenta una factura que quedó en ERROR, con el mismo número."""
+    from app.tools.sri_emision import reintentar_factura
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT p.ubicacion_id
+            FROM facturas f
+            JOIN pedidos p ON p.id = f.pedido_id
+            WHERE f.id = %s
+        """, (factura_id,))
+        fila = cursor.fetchone()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Factura no encontrada.")
+        if usuario["rol"] != "superadmin":
+            if usuario["ubicacion_id"] is None or int(usuario["ubicacion_id"]) != int(fila[0]):
+                raise HTTPException(status_code=403, detail="No tienes acceso a esta factura.")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+    try:
+        resultado = reintentar_factura(factura_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al reintentar la factura: {e}")
+
+    if resultado.get("estado") != "ok":
+        detalle = "; ".join(str(e) for e in (resultado.get("errores") or []))
+        detalle = detalle or "No se pudo reintentar la factura."
+        raise HTTPException(
+            status_code=502,
+            detail=f"Factura {resultado.get('numero')} sigue en error: {detalle}",
+        )
+    return resultado
     
 # ============================================================
 # FACTURACIÓN (listado y emisión en lote)
@@ -1384,12 +1442,17 @@ def facturar_lote(body: FacturasLote, usuario: dict = Depends(usuario_actual)):
                     conexion.close()
 
             r = emitir_factura(pedido_id, tipo_identificacion="consumidor_final")
+            error_factura = None
+            if r.get("estado") != "ok":
+                error_factura = "; ".join(str(e) for e in (r.get("errores") or [])) or None
             resultados.append({
                 "pedido_id": pedido_id,
                 "estado": r.get("estado"),
                 "numero": r.get("numero"),
                 "estado_sri": r.get("estado_sri"),
                 "total": r.get("total"),
+                "factura_id": r.get("factura_id"),
+                "error": error_factura,
             })
         except ValueError as e:
             resultados.append({"pedido_id": pedido_id, "estado": "error", "error": str(e)})
@@ -1423,7 +1486,8 @@ def listar_facturas(
         cursor = conexion.cursor()
         cursor.execute("""
             SELECT f.id, f.numero, f.fecha, f.pedido_id, f.nombre_factura,
-                   f.subtotal, f.iva, f.total, f.estado, f.estado_sri, f.ambiente, f.origen
+                   f.subtotal, f.iva, f.total, f.estado, f.estado_sri, f.ambiente, f.origen,
+                   f.error_sri
             FROM facturas f
             JOIN pedidos p ON p.id = f.pedido_id
             WHERE (%(ubic)s IS NULL OR p.ubicacion_id = %(ubic)s)
@@ -1442,6 +1506,7 @@ def listar_facturas(
                 "pedido_id": f[3], "nombre_factura": f[4],
                 "subtotal": float(f[5]), "iva": float(f[6]), "total": float(f[7]),
                 "estado": f[8], "estado_sri": f[9], "ambiente": f[10], "origen": f[11],
+                "error_sri": f[12],
             }
             for f in cursor.fetchall()
         ]

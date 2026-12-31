@@ -12,8 +12,10 @@ La serie se resuelve por sede + punto de emisión:
 Cada serie tiene su propio secuencial.
 """
 import base64
+import html
 import os
-from datetime import date
+import re
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 import psycopg2
@@ -25,6 +27,13 @@ from app.core.config import DATABASE_URL
 
 SRI_CORE_URL = os.getenv("SRI_CORE_URL", "").rstrip("/")
 TIMEOUT = 90
+
+SRI_AUTORIZACION = {
+    "1": "https://celcer.sri.gob.ec/comprobantes-electronicos-ws/AutorizacionComprobantesOffline",
+    "2": "https://cel.sri.gob.ec/comprobantes-electronicos-ws/AutorizacionComprobantesOffline",
+}
+SRI_CONSULTA_TIMEOUT = 30
+ECUADOR_TZ = timezone(timedelta(hours=-5))
 
 FORMA_PAGO = {
     "efectivo": "01",
@@ -104,6 +113,154 @@ def _siguiente_secuencial(cursor, ubicacion_id, pto_emi, tipo_doc="01"):
         RETURNING ultimo_numero
     """, (ubicacion_id, pto_emi, tipo_doc))
     return cursor.fetchone()[0]
+
+
+def _tag_texto(texto, tag):
+    match = re.search(fr"<{tag}>([\s\S]*?)</{tag}>", texto)
+    return match.group(1).strip() if match else None
+
+
+def _generar_clave_acceso(fecha_emision, ruc, ambiente, codigo_estab, pto_emi, secuencial,
+                          codigo_numerico="12345678"):
+    """Misma clave de 49 dígitos que genera el sri-core-service."""
+    if isinstance(fecha_emision, datetime):
+        fecha_emision = fecha_emision.date()
+    if isinstance(fecha_emision, date):
+        fecha_txt = fecha_emision.strftime("%d%m%Y")
+    else:
+        texto = str(fecha_emision).strip()
+        if re.fullmatch(r"\d{2}/\d{2}/\d{4}", texto):
+            fecha_txt = texto.replace("/", "")
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", texto):
+            fecha_txt = date.fromisoformat(texto).strftime("%d%m%Y")
+        elif re.fullmatch(r"\d{8}", texto):
+            fecha_txt = texto
+        else:
+            raise ValueError(f"Fecha de emisión inválida para la clave de acceso: {fecha_emision}")
+
+    base = (
+        fecha_txt
+        + "01"
+        + str(ruc).zfill(13)
+        + str(ambiente).zfill(1)
+        + (str(codigo_estab) + str(pto_emi)).replace("-", "").zfill(6)
+        + str(secuencial).zfill(9)
+        + str(codigo_numerico).zfill(8)
+        + "1"
+    )
+    if len(base) != 48:
+        raise ValueError(f"La base de la clave de acceso debe tener 48 dígitos y tiene {len(base)}.")
+
+    suma = 0
+    factor = 2
+    for caracter in reversed(base):
+        suma += int(caracter) * factor
+        factor = 2 if factor == 7 else factor + 1
+    verificador = 11 - (suma % 11)
+    if verificador == 11:
+        verificador = 0
+    if verificador == 10:
+        verificador = 1
+    return base + str(verificador)
+
+
+def _fecha_emision_factura(fecha_db, clave_acceso):
+    """Fecha original de emisión; se conserva al reintentar."""
+    if clave_acceso and len(str(clave_acceso)) >= 8 and str(clave_acceso)[:8].isdigit():
+        try:
+            return datetime.strptime(str(clave_acceso)[:8], "%d%m%Y").date()
+        except ValueError:
+            pass
+    if isinstance(fecha_db, datetime):
+        fecha = fecha_db
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        return fecha.astimezone(ECUADOR_TZ).date()
+    if isinstance(fecha_db, date):
+        return fecha_db
+    raise ValueError("No se pudo determinar la fecha de emisión de la factura fallida.")
+
+
+def _tipo_id_sri(valor):
+    texto = str(valor or "").strip()
+    return TIPO_ID.get(texto.lower(), texto)
+
+
+def _extraer_errores_core(datos, respuesta):
+    errores = datos.get("errores")
+    if isinstance(errores, str):
+        errores = [errores]
+    elif not isinstance(errores, list):
+        errores = []
+
+    if datos.get("error"):
+        errores.append(str(datos["error"]))
+
+    if not errores and not datos.get("success"):
+        try:
+            texto = (respuesta.text or "").strip()
+        except Exception:
+            texto = ""
+        codigo = getattr(respuesta, "status_code", "?")
+        if texto:
+            errores.append(f"HTTP {codigo}: {texto[:400]}")
+        else:
+            errores.append(f"HTTP {codigo} sin detalle")
+    return errores
+
+
+def _enviar_al_core(payload):
+    try:
+        respuesta = requests.post(
+            f"{SRI_CORE_URL}/api/v1/factura", json=payload, timeout=TIMEOUT
+        )
+    except Exception as e:
+        mensaje = f"Error de conexión con el servicio de facturación: {e}"
+        return {"success": False, "error": mensaje}, [mensaje]
+    try:
+        datos = respuesta.json()
+    except Exception:
+        datos = {}
+    if not isinstance(datos, dict):
+        datos = {}
+    errores = _extraer_errores_core(datos, respuesta)
+    return datos, errores
+
+
+def _consultar_autorizacion_sri(clave_acceso, ambiente):
+    url = SRI_AUTORIZACION.get(str(ambiente), SRI_AUTORIZACION["2"])
+    soap = (
+        '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+        'xmlns:aut="http://ec.gob.sri.ws.autorizacion"><soapenv:Header/>'
+        '<soapenv:Body><aut:autorizacionComprobante>'
+        f"<claveAccesoComprobante>{clave_acceso}</claveAccesoComprobante>"
+        "</aut:autorizacionComprobante></soapenv:Body></soapenv:Envelope>"
+    )
+    try:
+        respuesta = requests.post(
+            url,
+            data=soap.encode("utf-8"),
+            headers={"Content-Type": "text/xml;charset=UTF-8"},
+            timeout=SRI_CONSULTA_TIMEOUT,
+        )
+    except Exception as e:
+        raise ValueError(f"No se pudo consultar el SRI: {e}")
+    if respuesta.status_code >= 400:
+        raise ValueError(
+            f"El SRI respondió HTTP {respuesta.status_code} al consultar la autorización."
+        )
+    texto = respuesta.text or ""
+    bloque = _tag_texto(texto, "autorizacion") or ""
+    xml = _tag_texto(bloque, "comprobante")
+    if xml:
+        xml = html.unescape(xml)
+    return {
+        "estado": _tag_texto(bloque, "estado"),
+        "numero_autorizacion": _tag_texto(bloque, "numeroAutorizacion"),
+        "fecha_autorizacion": _tag_texto(bloque, "fechaAutorizacion"),
+        "xml": xml,
+        "mensajes": re.findall(r"<mensaje>([\s\S]*?)</mensaje>", texto),
+    }
 
 
 def _detalles_y_totales(cursor, pedido_id, iva_tarifa):
@@ -293,12 +450,17 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
         conexion.commit()
 
         numero = f"{punto['codigo_estab']}-{punto['pto_emi']}-{secuencial:09d}"
+        fecha_emision = date.today()
+        clave_calculada = _generar_clave_acceso(
+            fecha_emision, cfg["ruc"], cfg["ambiente"],
+            punto["codigo_estab"], punto["pto_emi"], secuencial,
+        )
 
         payload = {
             "p12Base64": base64.b64encode(p12).decode(),
             "p12Password": password,
             "ambiente": cfg["ambiente"],
-            "fechaEmision": date.today().strftime("%d/%m/%Y"),
+            "fechaEmision": fecha_emision.strftime("%d/%m/%Y"),
             "secuencial": f"{secuencial:09d}",
             "emisor": {
                 "razonSocial": cfg["razon_social"],
@@ -318,16 +480,9 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "detalles": detalles,
         }
 
-        respuesta = requests.post(
-            f"{SRI_CORE_URL}/api/v1/factura", json=payload, timeout=TIMEOUT
-        )
-
-        try:
-            datos = respuesta.json()
-        except Exception:
-            datos = {"success": False, "errores": [respuesta.text[:300]]}
-
+        datos, errores = _enviar_al_core(payload)
         estado_sri = datos.get("estado") or ("AUTORIZADO" if datos.get("success") else "ERROR")
+        clave_acceso = datos.get("claveAcceso") or clave_calculada
 
         cursor.execute("""
             INSERT INTO facturas
@@ -343,12 +498,12 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             (email or ""), base, iva, importe,
             "EMITIDA" if datos.get("success") else "ERROR",
             origen,
-            datos.get("claveAcceso"),
+            clave_acceso,
             datos.get("numeroAutorizacion"),
             datos.get("fechaAutorizacion"),
             estado_sri,
             cfg["ambiente"],
-            None if datos.get("success") else str(datos.get("errores"))[:1000],
+            None if datos.get("success") else str(errores)[:1000],
             datos.get("xmlFirmado"),
         ))
         factura_id = cursor.fetchone()[0]
@@ -360,7 +515,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "pedido_id": pedido_id,
             "numero": numero,
             "serie": f"{punto['codigo_estab']}-{punto['pto_emi']}",
-            "clave_acceso": datos.get("claveAcceso"),
+            "clave_acceso": clave_acceso,
             "estado_sri": estado_sri,
             "ambiente": cfg["ambiente"],
             "subtotal": base,
@@ -369,7 +524,7 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             "total_pedido": float(total_pedido),
             "diferencia": round(importe - float(total_pedido), 2),
             "pago_inferido": pago_inferido,
-            "errores": datos.get("errores"),
+            "errores": errores,
         }
 
     except ValueError:
@@ -382,6 +537,221 @@ def emitir_factura(pedido_id, tipo_identificacion="consumidor_final", identifica
             try: conexion.rollback()
             except Exception: pass
         raise ValueError(f"Error al emitir la factura: {type(e).__name__}: {e}")
+    finally:
+        try:
+            if cursor: cursor.close()
+            if conexion: conexion.close()
+        except Exception:
+            pass
+
+
+def reintentar_factura(factura_id):
+    """Reintenta una factura que quedó en ERROR usando el mismo número y secuencial.
+
+    Primero consulta el SRI con la clave de acceso:
+      - Si ya está autorizada, recupera el XML y actualiza la factura.
+      - Si no existe en el SRI, reenvía la misma factura (mismo número).
+      - Si está en otro estado (en proceso, rechazada), no reenvía y avisa.
+    """
+    if not SRI_CORE_URL:
+        raise ValueError("SRI_CORE_URL no está configurado en el servidor.")
+
+    conexion = None
+    cursor = None
+    try:
+        conexion = psycopg2.connect(DATABASE_URL)
+        cursor = conexion.cursor()
+        cursor.execute("""
+            SELECT f.pedido_id, f.numero, f.fecha, f.tipo_identificacion,
+                   f.identificacion, f.nombre_factura, f.clave_acceso,
+                   f.estado_sri, f.xml_firmado, f.subtotal, f.iva, f.total,
+                   p.ubicacion_id, p.estado, p.total, p.metodo_pago
+            FROM facturas f
+            JOIN pedidos p ON p.id = f.pedido_id
+            WHERE f.id = %s
+        """, (factura_id,))
+        fila = cursor.fetchone()
+        if not fila:
+            raise ValueError("La factura no existe.")
+        (pedido_id, numero, fecha_factura, tipo_id, identificacion, nombre_factura,
+         clave_guardada, estado_sri_guardado, xml_guardado, subtotal_guardado,
+         iva_guardado, total_guardado, ubicacion_id, estado_pedido, total_pedido,
+         metodo_pedido) = fila
+
+        if (estado_sri_guardado or "").upper() == "AUTORIZADO" and xml_guardado:
+            raise ValueError(f"La factura {numero} ya está autorizada.")
+        if (estado_pedido or "").lower() == "cancelado":
+            raise ValueError("No se puede reintentar la factura de un pedido cancelado.")
+
+        partes = str(numero or "").split("-")
+        if len(partes) != 3:
+            raise ValueError(f"El número de factura {numero} no tiene el formato esperado.")
+        codigo_estab, pto_emi, sec_txt = partes
+        try:
+            secuencial = int(sec_txt)
+        except ValueError:
+            raise ValueError(f"El secuencial de la factura {numero} no es válido.")
+
+        cfg = _config(cursor)
+        punto = _punto_emision(cursor, ubicacion_id)
+        p12, password = _certificado(cursor)
+        detalles, base, iva, importe = _detalles_y_totales(cursor, pedido_id, cfg["iva_tarifa"])
+        pagos, pago_inferido = _pagos(cursor, pedido_id, importe, metodo_pedido)
+        fecha_emision = _fecha_emision_factura(fecha_factura, clave_guardada)
+        tipo_id_sri = _tipo_id_sri(tipo_id)
+        comprador = {
+            "tipoId": tipo_id_sri,
+            "identificacion": (identificacion or "").strip(),
+            "razonSocial": (nombre_factura or "").strip(),
+        }
+        if not comprador["identificacion"] or not comprador["razonSocial"]:
+            raise ValueError("La factura no tiene los datos completos del comprador.")
+
+        comparaciones = (
+            (subtotal_guardado, base), (iva_guardado, iva),
+            (total_guardado, importe), (total_pedido, importe),
+        )
+        if any(a is None or abs(float(a) - float(b)) > 0.005 for a, b in comparaciones):
+            raise ValueError(
+                "El pedido cambió después del intento fallido; no se puede reutilizar el mismo número."
+            )
+
+        clave_calculada = _generar_clave_acceso(
+            fecha_emision, cfg["ruc"], cfg["ambiente"],
+            codigo_estab, pto_emi, secuencial,
+        )
+        if clave_guardada and clave_guardada != clave_calculada:
+            raise ValueError(
+                "La clave guardada no coincide con el número y la fecha de la factura; "
+                "no se puede reintentar automáticamente."
+            )
+        clave_acceso = clave_guardada or clave_calculada
+
+        # Verificar primero si el SRI ya la tiene autorizada (por ejemplo, el fallo
+        # pudo ser al consultar la autorización después de recibirla).
+        try:
+            consulta = _consultar_autorizacion_sri(clave_acceso, cfg["ambiente"])
+        except ValueError as e:
+            raise ValueError(f"No se pudo verificar la factura {numero} en el SRI: {e}")
+        estado_actual = (consulta.get("estado") or "").upper()
+
+        if estado_actual == "AUTORIZADO":
+            if not consulta.get("xml"):
+                raise ValueError(
+                    "El SRI reporta la factura como autorizada, pero no devolvió el XML."
+                )
+            cursor.execute("""
+                UPDATE facturas
+                SET estado='EMITIDA', estado_sri='AUTORIZADO', clave_acceso=%s,
+                    numero_autorizacion=%s, fecha_autorizacion=%s,
+                    error_sri=NULL, xml_firmado=%s
+                WHERE id=%s
+            """, (
+                clave_acceso,
+                consulta.get("numero_autorizacion") or clave_acceso,
+                consulta.get("fecha_autorizacion"),
+                consulta["xml"],
+                factura_id,
+            ))
+            conexion.commit()
+            return {
+                "estado": "ok",
+                "recuperada": True,
+                "factura_id": factura_id,
+                "pedido_id": pedido_id,
+                "numero": numero,
+                "clave_acceso": clave_acceso,
+                "estado_sri": "AUTORIZADO",
+                "ambiente": cfg["ambiente"],
+                "subtotal": base,
+                "iva": iva,
+                "total": importe,
+                "total_pedido": float(total_pedido),
+                "errores": [],
+            }
+
+        if estado_actual:
+            raise ValueError(
+                f"El SRI reporta la factura {numero} en estado {estado_actual}. No se reenvió."
+            )
+
+        payload = {
+            "p12Base64": base64.b64encode(p12).decode(),
+            "p12Password": password,
+            "ambiente": cfg["ambiente"],
+            "fechaEmision": fecha_emision.strftime("%d/%m/%Y"),
+            "secuencial": f"{secuencial:09d}",
+            "emisor": {
+                "razonSocial": cfg["razon_social"],
+                "nombreComercial": cfg["nombre_comercial"] or cfg["razon_social"],
+                "ruc": cfg["ruc"],
+                "estab": codigo_estab,
+                "ptoEmi": pto_emi,
+                "direccion": punto["direccion"] or cfg["direccion"],
+                "obligado": "SI" if cfg["obligado_contab"] else "NO",
+            },
+            "comprador": comprador,
+            "totalSinImpuestos": base,
+            "totalDescuento": 0.00,
+            "importeTotal": importe,
+            "pagos": pagos,
+            "impuestos": [{"codigoPorcentaje": "4", "baseImponible": base, "valor": iva}],
+            "detalles": detalles,
+        }
+
+        datos, errores = _enviar_al_core(payload)
+        estado_sri = datos.get("estado") or ("AUTORIZADO" if datos.get("success") else "ERROR")
+        clave_final = datos.get("claveAcceso") or clave_acceso
+
+        if datos.get("success"):
+            cursor.execute("""
+                UPDATE facturas
+                SET estado='EMITIDA', estado_sri=%s, clave_acceso=%s,
+                    numero_autorizacion=%s, fecha_autorizacion=%s,
+                    error_sri=NULL, xml_firmado=%s
+                WHERE id=%s
+            """, (
+                estado_sri, clave_final,
+                datos.get("numeroAutorizacion"), datos.get("fechaAutorizacion"),
+                datos.get("xmlFirmado"), factura_id,
+            ))
+        else:
+            cursor.execute("""
+                UPDATE facturas
+                SET estado='ERROR', estado_sri=%s,
+                    clave_acceso=COALESCE(clave_acceso, %s),
+                    error_sri=%s
+                WHERE id=%s
+            """, (estado_sri, clave_final, str(errores)[:1000], factura_id))
+        conexion.commit()
+
+        return {
+            "estado": "ok" if datos.get("success") else "error",
+            "recuperada": False,
+            "factura_id": factura_id,
+            "pedido_id": pedido_id,
+            "numero": numero,
+            "clave_acceso": clave_final,
+            "estado_sri": estado_sri,
+            "ambiente": cfg["ambiente"],
+            "subtotal": base,
+            "iva": iva,
+            "total": importe,
+            "total_pedido": float(total_pedido),
+            "pago_inferido": pago_inferido,
+            "errores": errores,
+        }
+
+    except ValueError:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise
+    except Exception as e:
+        if conexion:
+            try: conexion.rollback()
+            except Exception: pass
+        raise ValueError(f"Error al reintentar la factura: {type(e).__name__}: {e}")
     finally:
         try:
             if cursor: cursor.close()
